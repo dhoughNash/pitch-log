@@ -107,28 +107,67 @@ async function fcScrape(url, firecrawlKey) {
   } finally { to.done(); }
 }
 
+// Firecrawl limits how many requests can run at once (plan-dependent), so searches go through a small queue
+// and retry when rate-limited. Without this, 20+ parallel searches mostly fail and the details come back empty.
+const FC_CONCURRENCY = 3;
+let fcActive = 0;
+const fcWaiters = [];
+const fcStats = { ok: 0, fail: 0, lastErr: '' };
+async function fcSlot() {
+  if (fcActive >= FC_CONCURRENCY) await new Promise(function (res) { fcWaiters.push(res); });
+  fcActive++;
+}
+function fcRelease() {
+  fcActive--;
+  const next = fcWaiters.shift();
+  if (next) next();
+}
+function sleep(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
+
 async function fcSearch(query, limit, perPage, firecrawlKey) {
-  const to = withTimeout(45000);
+  await fcSlot();
   try {
-    const r = await fetch('https://api.firecrawl.dev/v2/search', {
-      method: 'POST',
-      signal: to.signal,
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + firecrawlKey },
-      body: JSON.stringify({ query: query, limit: limit || 2, scrapeOptions: { formats: [{ type: 'markdown' }] } })
-    });
-    const data = await r.json();
-    if (!data.success) return { text: '', urls: [] };
-    const items = (data.data && data.data.web) || [];
-    return {
-      text: items.map(function (it) {
-        return '### ' + (it.title || it.url) + '\n' + (it.url || '') + '\n' + (it.markdown || it.description || '').slice(0, perPage || 2500);
-      }).join('\n\n'),
-      urls: items.map(function (it) { return it.url; }).filter(Boolean)
-    };
-  } catch (e) {
-    console.log('Search error:', query, e.message);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const to = withTimeout(60000);
+      try {
+        const r = await fetch('https://api.firecrawl.dev/v2/search', {
+          method: 'POST',
+          signal: to.signal,
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + firecrawlKey },
+          body: JSON.stringify({ query: query, limit: limit || 2, scrapeOptions: { formats: [{ type: 'markdown' }] } })
+        });
+        const raw = await r.text();
+        let data = {};
+        try { data = JSON.parse(raw); } catch (e) {}
+        if (r.status === 429 || r.status >= 500) {
+          fcStats.lastErr = 'HTTP ' + r.status + ' ' + raw.slice(0, 120);
+          console.log('Search retry', attempt + 1, query.slice(0, 40), fcStats.lastErr);
+          await sleep(2000 * (attempt + 1));
+          continue;
+        }
+        if (!r.ok || !data.success) {
+          fcStats.fail++;
+          fcStats.lastErr = 'HTTP ' + r.status + ' ' + raw.slice(0, 160);
+          console.log('Search failed:', query.slice(0, 40), fcStats.lastErr);
+          return { text: '', urls: [] };
+        }
+        fcStats.ok++;
+        const items = (data.data && data.data.web) || [];
+        return {
+          text: items.map(function (it) {
+            return '### ' + (it.title || it.url) + '\n' + (it.url || '') + '\n' + (it.markdown || it.description || '').slice(0, perPage || 2500);
+          }).join('\n\n'),
+          urls: items.map(function (it) { return it.url; }).filter(Boolean)
+        };
+      } catch (e) {
+        fcStats.lastErr = e.message;
+        console.log('Search error:', query.slice(0, 40), e.message);
+        await sleep(1500);
+      } finally { to.done(); }
+    }
+    fcStats.fail++;
     return { text: '', urls: [] };
-  } finally { to.done(); }
+  } finally { fcRelease(); }
 }
 
 async function claudeJson(prompt, maxTokens, anthropicKey) {
@@ -233,10 +272,14 @@ exports.handler = async function (event) {
     });
 
     // ── 2. Enrichment (batches of 4 songs, run 3 batches at a time) ─────────
+    const artistCtx = {};
     async function enrichBatch(batch) {
       const ctxs = await Promise.all(batch.map(async function (s) {
-        const a = await fcSearch(s.artist + ' discography latest album singles ' + (new Date().getFullYear()), 2, 2500, firecrawlKey);
-        const b = await fcSearch('"' + s.title + '" ' + s.artist + ' BPM key tempo songbpm', 2, 1200, firecrawlKey);
+        const lead = s.artist.split(/\s*(?:&|,| feat\.? | with | x )\s*/i)[0] || s.artist;
+        // one album/singles search per lead artist (shared by all of their songs on the chart)
+        if (!artistCtx[lead]) artistCtx[lead] = fcSearch(lead + ' new album singles release dates ' + (new Date().getFullYear()), 3, 2500, firecrawlKey);
+        const a = await artistCtx[lead];
+        const b = await fcSearch('"' + s.title + '" ' + lead + ' BPM key tempo songbpm', 2, 1200, firecrawlKey);
         return { s: s, a: a, b: b };
       }));
       const notes = ctxs.map(function (c, i) {
@@ -264,37 +307,42 @@ exports.handler = async function (event) {
     const batches = [];
     for (let i = 0; i < songs.length; i += 4) batches.push(songs.slice(i, i + 4));
     const allUrls = sources.slice();
-    for (let i = 0; i < batches.length; i += 3) {
-      const results = await Promise.all(batches.slice(i, i + 3).map(enrichBatch));
-      results.forEach(function (res) {
-        res.urls.forEach(function (u) { if (allUrls.length < 40 && allUrls.indexOf(u) < 0) allUrls.push(u); });
-        if (!Array.isArray(res.out)) return;
-        res.out.forEach(function (e) {
-          const s = res.batch[num(e.i)];
-          if (!s) return;
-          s.album = str(e.album) || null;
-          s.albumReleased = /^\d{4}(-\d{2}){0,2}$/.test(str(e.albumReleased)) ? str(e.albumReleased) : null;
-          s.albumUpcoming = e.albumUpcoming === true;
-          s.singleNumber = num(e.singleNumber);
-          s.singlesFromAlbum = num(e.singlesFromAlbum);
-          const bpm = num(e.bpm);
-          s.bpm = bpm && bpm >= 40 && bpm <= 220 ? Math.round(bpm) : null;
-          s.key = str(e.key) || null;
-          s.tempo = ['up', 'mid', 'down'].indexOf(e.tempo) >= 0 ? e.tempo : null;
-          s.themes = Array.isArray(e.themes) ? e.themes.map(str).filter(Boolean).slice(0, 3) : [];
-          s.mood = str(e.mood) || null;
-          s.confidence = ['high', 'medium', 'low'].indexOf(e.confidence) >= 0 ? e.confidence : 'low';
-          s.notes = str(e.notes);
-        });
+    function applyResult(res) {
+      res.urls.forEach(function (u) { if (allUrls.length < 40 && allUrls.indexOf(u) < 0) allUrls.push(u); });
+      if (!Array.isArray(res.out)) return;
+      res.out.forEach(function (e) {
+        const s = res.batch[num(e.i)];
+        if (!s) return;
+        s.album = str(e.album) || null;
+        s.albumReleased = /^\d{4}(-\d{2}){0,2}$/.test(str(e.albumReleased)) ? str(e.albumReleased) : null;
+        s.albumUpcoming = e.albumUpcoming === true;
+        s.singleNumber = num(e.singleNumber);
+        s.singlesFromAlbum = num(e.singlesFromAlbum);
+        const bpm = num(e.bpm);
+        s.bpm = bpm && bpm >= 40 && bpm <= 220 ? Math.round(bpm) : null;
+        s.key = str(e.key) || null;
+        s.tempo = ['up', 'mid', 'down'].indexOf(e.tempo) >= 0 ? e.tempo : null;
+        s.themes = Array.isArray(e.themes) ? e.themes.map(str).filter(Boolean).slice(0, 3) : [];
+        s.mood = str(e.mood) || null;
+        s.confidence = ['high', 'medium', 'low'].indexOf(e.confidence) >= 0 ? e.confidence : 'low';
+        s.notes = str(e.notes);
       });
-      // progressive save so the app fills in as batches finish
-      await saveCache(userId, accessToken, { status: 'partial', songs: songs, sources: allUrls, note: 'Adding album cycle, BPM and key...' });
     }
+    // Run the batches together (the Firecrawl queue above does the throttling) and save as each one finishes.
+    await Promise.all(batches.map(function (b) {
+      return enrichBatch(b).then(function (res) {
+        applyResult(res);
+        return saveCache(userId, accessToken, { status: 'partial', songs: songs, sources: allUrls, note: 'Adding album cycle, BPM and key...' });
+      });
+    }));
 
-    await saveCache(userId, accessToken, {
-      status: 'ready', songs: songs, sources: allUrls,
-      note: chartName + (chartDate && chartName.indexOf(chartDate) < 0 ? ', ' + chartDate : '')
-    });
+    const filled = songs.filter(function (x) { return x.album || x.bpm; }).length;
+    let finalNote = chartName + (chartDate && chartName.indexOf(chartDate) < 0 ? ', ' + chartDate : '');
+    if (filled < songs.length / 2) {
+      finalNote += ' \u2014 details lookup mostly failed (' + fcStats.ok + ' searches ok, ' + fcStats.fail + ' failed' + (fcStats.lastErr ? '; last error: ' + fcStats.lastErr : '') + ')';
+    }
+    console.log('Enrichment done. songs with details:', filled, 'of', songs.length, 'firecrawl', JSON.stringify(fcStats));
+    await saveCache(userId, accessToken, { status: 'ready', songs: songs, sources: allUrls, note: finalNote });
   } catch (err) {
     console.log('Charts refresh error:', err.message);
     await saveCache(userId, accessToken, { status: 'error', note: 'Chart refresh failed: ' + err.message }).catch(function () {});
