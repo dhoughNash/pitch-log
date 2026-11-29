@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Pitch Log</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -545,9 +548,10 @@ async function triggerChartRefresh(userId,accessToken){
   if(!r.ok) throw new Error('Could not start the chart refresh ('+r.status+')');
 }
 var MONTHS_SHORT=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+var CYCLE_MONTHS=18; // assumed length of an album cycle
 function monthsBetween(fromMs,toMs){ return (toMs-fromMs)/(1000*60*60*24*30.44); }
 function fmtMonth(ms){ var d=new Date(ms); return MONTHS_SHORT[d.getUTCMonth()]+' '+d.getUTCFullYear(); }
-// Estimates where an artist is in their album cycle. A typical country cycle runs about 24 months
+// Estimates where an artist is in their album cycle. We assume a cycle runs 18 months (CYCLE_MONTHS)
 // and 3-5 singles. Score = 60% how far through the time window + 40% how many singles are out.
 function cycleInfo(song){
   var rel=song.albumReleased;
@@ -558,25 +562,34 @@ function cycleInfo(song){
   if(!song.album&&!relMs&&!singles) return {known:false};
   var upcoming=song.albumUpcoming||(relMs&&relMs>now);
   var months=relMs?Math.max(0,monthsBetween(relMs,now)):null;
-  var agePct=upcoming?0:(months!==null?Math.min(100,months/24*100):null);
+  var agePct=upcoming?0:(months!==null?Math.min(100,months/CYCLE_MONTHS*100):null);
   var singlesPct=singles?Math.min(100,singles/4*100):null;
   var score;
   if(upcoming) score=Math.min(15,singlesPct!==null?Math.round(singlesPct*0.15):5);
   else if(agePct!==null&&singlesPct!==null) score=Math.round(agePct*0.6+singlesPct*0.4);
   else if(agePct!==null) score=Math.round(agePct*0.8);
   else score=Math.round(singlesPct*0.8);
-  var stage,signal;
-  if(upcoming){stage='Pre-release';signal='low';}
-  else if(score<25){stage='Early cycle';signal='low';}
-  else if(score<50){stage='Mid cycle';signal='low';}
-  else if(score<70){stage='Late cycle';signal='watch';}
-  else {stage='End of cycle';signal='high';}
-  var win=null;
-  if(relMs&&!upcoming){
-    var a=relMs+18*30.44*864e5,b=relMs+30*30.44*864e5;
-    win=(b<now)?'Overdue — any time':(fmtMonth(Math.max(a,now))+' – '+fmtMonth(b));
+  // Timing model from the Nashville album-cycle research: a 24-month reference cycle, scaled to CYCLE_MONTHS.
+  //   months 0-4   album launch (artist busy with singles/promo)
+  //   months 4-8   early exploration: writing, collecting demos, building relationships
+  //   months 8-16  PRIME WINDOW: active song search, co-writes, recording and selection (8-14 months before the next album)
+  //   months 16-19 good window: late adds for specific needs (5-8 months before the next album)
+  //   months 19-24 mostly closed: aim at the following cycle (0-4 months before the next album)
+  var pos=score/100*24, stage, signal, action;
+  if(!upcoming&&months!==null&&months>=CYCLE_MONTHS) pos=24; // a full cycle has passed: the next album is due regardless of single count
+  if(pos<4){stage=upcoming?'Pre-release / launch':'Album launch';signal='low';action='Too early \u2014 busy with the current album';}
+  else if(pos<8){stage='Early exploration';signal='watch';action='Build the relationship, get your sound in front of them';}
+  else if(pos<16){stage='Prime window';signal='high';action='Best time to get songs in circulation';}
+  else if(pos<19){stage='Late adds';signal='watch';action='Good for a specific missing song';}
+  else if(pos<23.5){stage='Mostly closed';signal='low';action='Album mostly picked \u2014 aim at the next cycle';}
+  else {stage='Next album due';signal='watch';action='Check whether the next album is still open';}
+  var win=null,winState=null;
+  if(relMs){
+    var perMo=CYCLE_MONTHS/24*30.44*864e5;
+    var a=relMs+8*perMo,b=relMs+16*perMo;
+    if(pos<23.5){ win=fmtMonth(a)+' \u2013 '+fmtMonth(b); winState=now<a?'opens soon':(now<=b?'open now':'passed'); }
   }
-  return {known:true,upcoming:!!upcoming,months:months,score:score,stage:stage,signal:signal,window:win,singles:singles};
+  return {known:true,upcoming:!!upcoming,months:months,score:score,stage:stage,signal:signal,action:action,window:win,windowState:winState,singles:singles};
 }
 function normName(x){ return (x||'').toLowerCase().replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim(); }
 
@@ -646,12 +659,22 @@ function PitchesView(props){
   var pitches=props.pitches,contacts=props.contacts,onNew=props.onNew,onEdit=props.onEdit,onDelete=props.onDelete,onStatus=props.onStatus;
   var _f=useState('all'),filter=_f[0],setFilter=_f[1];
   var _sf=useState(false),staleOnly=_sf[0],setStaleOnly=_sf[1];
+  var _q=useState(''),query=_q[0],setQuery=_q[1];
   var contMap={};
   contacts.forEach(function(c){contMap[c.id]=c;});
   var counts={};
   Object.keys(STATUS_CFG).forEach(function(k){counts[k]=pitches.filter(function(p){return p.status===k;}).length;});
   var staleCount=pitches.filter(isStale).length;
+  // Search: every word typed must appear somewhere in the pitch's songs, target artist, contact, notes or status.
+  var terms=query.toLowerCase().split(/\s+/).filter(Boolean);
+  function matchesSearch(p){
+    if(!terms.length) return true;
+    var ct=contMap[p.contactId];
+    var hay=[splitSongs(p.songTitle).join(' '),p.artistTarget,ct&&ct.name,ct&&ct.company,ct&&ct.role,p.notes,(STATUS_CFG[p.status]||{}).label].filter(Boolean).join(' ').toLowerCase();
+    return terms.every(function(t){return hay.indexOf(t)>=0;});
+  }
   var shown=pitches.filter(function(p){
+    if(!matchesSearch(p)) return false;
     if(staleOnly) return isStale(p);
     if(filter==='all') return true;
     return p.status===filter;
@@ -673,6 +696,13 @@ function PitchesView(props){
         );
       })
     ),
+    h('div',{style:{position:'relative',marginBottom:12}},
+      h('input',{className:'inp',type:'search',value:query,onChange:function(e){setQuery(e.target.value);},
+        placeholder:'Search pitches \u2014 song, artist, contact, notes...','aria-label':'Search pitches',style:{width:'100%',paddingRight:query?34:undefined}}),
+      query&&h('button',{type:'button',onClick:function(){setQuery('');},title:'Clear search','aria-label':'Clear search',
+        style:{position:'absolute',right:6,top:'50%',transform:'translateY(-50%)',background:'none',border:'none',color:'var(--text3)',cursor:'pointer',fontSize:16,padding:'2px 8px'}},'\u00d7')
+    ),
+    terms.length>0&&h('div',{style:{fontSize:12,color:'var(--text3)',margin:'-4px 0 10px'}},shown.length+' of '+pitches.length+' pitches match \u201c'+query.trim()+'\u201d'),
     h('div',{className:'filter-row'},
       h('button',{onClick:function(){setFilter('all');setStaleOnly(false);},className:'btn btn-'+(filter==='all'&&!staleOnly?'acc':'sec')},'All'),
       Object.entries(STATUS_CFG).map(function(entry){
@@ -684,8 +714,8 @@ function PitchesView(props){
     shown.length===0
       ?h('div',{className:'empty'},
           h('div',{style:{fontSize:32,marginBottom:12}},'🎵'),
-          h('div',{style:{fontSize:15,color:'var(--text2)',marginBottom:4}},filter==='all'&&!staleOnly?'No pitches yet':'No pitches matching this filter'),
-          filter==='all'&&!staleOnly&&h('div',{style:{fontSize:13}},'Start tracking your song pitches')
+          h('div',{style:{fontSize:15,color:'var(--text2)',marginBottom:4}},terms.length?'No pitches match your search':(filter==='all'&&!staleOnly?'No pitches yet':'No pitches matching this filter')),
+          filter==='all'&&!staleOnly&&!terms.length&&h('div',{style:{fontSize:13}},'Start tracking your song pitches')
         )
       :h('div',{className:'list'},
           shown.map(function(p){
@@ -1288,9 +1318,13 @@ function ChartsView(props){
     var onSheet=tipNames.some(function(n){return na.indexOf(n)>=0;});
     return {sg:sg,ci:ci,onSheet:onSheet};
   });
-  if(sortBy==='need') rows=rows.slice().sort(function(a,b){return (b.ci.known?b.ci.score:-1)-(a.ci.known?a.ci.score:-1);});
+  var sigRank={high:3,watch:2,low:1};
+  if(sortBy==='need') rows=rows.slice().sort(function(a,b){
+    var d=(b.ci.known?sigRank[b.ci.signal]:0)-(a.ci.known?sigRank[a.ci.signal]:0);
+    return d||(a.sg.rank-b.sg.rank);
+  });
   var loading=busy||(chart&&chart.status==='partial');
-  var sigCfg={high:{bg:'var(--ok-bg)',co:'var(--ok)',bo:'var(--ok-bo)',label:'Likely seeking material'},watch:{bg:'var(--hold-bg)',co:'var(--hold-co)',bo:'var(--hold-bo)',label:'Worth a look'},low:{bg:'var(--passed-bg)',co:'var(--passed-co)',bo:'var(--passed-bo)',label:'Not yet'}};
+  var sigCfg={high:{bg:'var(--ok-bg)',co:'var(--ok)',bo:'var(--ok-bo)',label:'Prime pitch window'},watch:{bg:'var(--hold-bg)',co:'var(--hold-co)',bo:'var(--hold-bo)',label:'Worth a look'},low:{bg:'var(--passed-bg)',co:'var(--passed-co)',bo:'var(--passed-bo)',label:'Not now'}};
   var tempoLbl={up:'Up-tempo',mid:'Mid-tempo',down:'Down-tempo'};
   var fetched=chart&&chart.fetchedAt?new Date(chart.fetchedAt):null;
 
@@ -1314,7 +1348,7 @@ function ChartsView(props){
     !songs.length&&!loading&&(!chart||chart.status!=='error')&&h('div',{className:'empty'},'No chart yet. Tap Refresh to load the current top 20.'),
     songs.length>0&&h('div',{className:'filter-row',style:{marginBottom:12}},
       h('button',{onClick:function(){setSortBy('rank');},className:'btn btn-'+(sortBy==='rank'?'acc':'sec')},'Chart order'),
-      h('button',{onClick:function(){setSortBy('need');},className:'btn btn-'+(sortBy==='need'?'acc':'sec')},'Most likely seeking material')
+      h('button',{onClick:function(){setSortBy('need');},className:'btn btn-'+(sortBy==='need'?'acc':'sec')},'Best to pitch now')
     ),
     h('div',{className:'list'},
       rows.map(function(rw){
@@ -1347,7 +1381,7 @@ function ChartsView(props){
                   h('span',{className:'chip',style:{background:sc.bg,color:sc.co,borderColor:sc.bo}},sc.label),
                   h('span',{style:{fontSize:12,color:'var(--text2)'}},ci.stage+(ci.months!=null&&!ci.upcoming?' · '+Math.round(ci.months)+' mo in':''))
                 ),
-                ci.window&&h('div',{style:{fontSize:12,color:'var(--text3)',marginTop:4}},'Next-album cuts likely: '+ci.window)
+                h('div',{style:{fontSize:12,color:'var(--text3)',marginTop:4}},ci.action+(ci.window?' \u00b7 prime window '+ci.window+(ci.windowState==='open now'?' (open now)':ci.windowState==='passed'?' (passed)':''):''))
               ):h('div',{style:{fontSize:12,color:'var(--text3)'}},'Album cycle not found for this song.')
             ),
             h('div',{style:{flex:'1 1 170px',minWidth:150,display:'flex',flexDirection:'column',gap:3}},
@@ -1365,7 +1399,7 @@ function ChartsView(props){
       })
     ),
     songs.length>0&&h('p',{style:{fontSize:11,color:'var(--text3)',marginTop:12,lineHeight:1.5}},
-      'Cycle % is an estimate: 60% how far into a typical ~24-month album cycle, 40% how many singles are out (about 4 is typical). BPM, key and themes come from web sources and are blank when not found — treat them as a starting point, not gospel.')
+      'Cycle % is an estimate: 60% how far into an assumed 18-month album cycle, 40% how many singles are out (about 4 is typical). Pitch timing follows the Nashville album-cycle model: early exploration at about 17\u201333% through, the prime window (active song search, co-writes, recording) at about 33\u201367%, late adds to about 80%, then mostly closed. BPM, key and themes come from web sources and are blank when not found — treat them as a starting point, not gospel.')
   );
 }
 
@@ -1542,7 +1576,8 @@ function HelpView(props){
       h('p',null,'Open ',h('b',null,'Market → Charts'),' to see the top 20 of the Billboard Hot Country Top 40 Spotify playlist. It is only as current as the playlist\u2019s owner keeps it. It updates itself the first time you open the app after Wednesday 8 AM each week, and you can click ',h('b',null,'\u21bb Refresh'),' any time. The list appears first; album cycle, BPM, and key fill in over the next minute or two.'),
       h('ul',null,
         h('li',null,h('b',null,'Single #'),' — which single from the current album this song is, and how many are out so far.'),
-        h('li',null,h('b',null,'Cycle %'),' — an estimate of how far through the album cycle the artist is (time since the album came out plus number of singles). The higher it is, the sooner they are likely to be cutting a new album. ',h('b',null,'Most likely seeking material'),' sorts by it.'),
+        h('li',null,h('b',null,'Cycle %'),' — an estimate of how far through the album cycle the artist is (time since the album came out plus number of singles).'),
+        h('li',null,h('b',null,'Pitch window'),' — based on the Nashville album-cycle model: artists are busy launching an album at first, start exploring songs early on, and are most actively searching, co-writing and recording in the middle of the cycle (the ',h('b',null,'prime window'),', with dates shown). Late in the cycle the album is mostly picked, so aim at the next one. ',h('b',null,'Best to pitch now'),' sorts the prime-window artists first.'),
         h('li',null,h('b',null,'BPM, key, feel, themes'),' — pulled from web sources; shown as \u2014 when not found.')
       ),
       h('p',null,'These are estimates to help you decide who to pitch, not facts from the label. Refreshes are limited to 15 per day.')
