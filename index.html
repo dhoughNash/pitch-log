@@ -1301,7 +1301,7 @@ function ChartsView(props){
     h('div',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',flexWrap:'wrap',gap:10,marginBottom:6}},
       h('div',null,
         h('h1',{style:{fontSize:20,fontWeight:600,margin:0}},'Charts'),
-        h('p',{style:{fontSize:13,color:'var(--text2)',margin:'3px 0 0'}},'Top 20 of the MusicRow Country Breakout Chart, with album-cycle and song details')
+        h('p',{style:{fontSize:13,color:'var(--text2)',margin:'3px 0 0'}},'Top 20 from your country chart playlist, with album-cycle and song details')
       ),
       h(Btn,{onClick:onRefresh,disabled:busy,cls:'acc'},busy?'Refreshing…':'↻ Refresh')
     ),
@@ -1411,7 +1411,7 @@ function HelpView(props){
         h('li',null,h('b',null,'Pitching → Contacts'),' — the managers, A&R reps, and publishers you pitch through.'),
         h('li',null,h('b',null,'Tip sheets → Who’s Looking'),' — artists who are currently looking for songs, taken from the tip sheets you import.'),
         h('li',null,h('b',null,'Tip sheets → Import'),' — where you upload a tip sheet (Excel file) to fill Who’s Looking.'),
-        h('li',null,h('b',null,'Market → Charts'),' — the current top 20 of the MusicRow Country Breakout Chart (a Spotify playlist), with where each artist is in their album cycle.'),
+        h('li',null,h('b',null,'Market → Charts'),' — the top 20 of a country chart kept as a Spotify playlist (Billboard Hot Country Top 40), with where each artist is in their album cycle.'),
         h('li',null,h('b',null,'✦ button (right side)'),' — AI Lookup: searches the web for an artist’s manager, A&R, and publisher.'),
         h('li',null,h('b',null,'? button (right side)'),' — this help guide.'),
         h('li',null,h('b',null,'Round initials button (far right)'),' — your account menu, with the address you are signed in as, Help & guide, and Sign out.')
@@ -1539,7 +1539,7 @@ function HelpView(props){
     ),
 
     h(HelpSection,{title:'Charts'},
-      h('p',null,'Open ',h('b',null,'Market → Charts'),' to see the current top 20 on the MusicRow Country Breakout Chart. It updates itself the first time you open the app after Wednesday 8 AM each week, and you can click ',h('b',null,'\u21bb Refresh'),' any time. The list appears first; album cycle, BPM, and key fill in over the next minute or two.'),
+      h('p',null,'Open ',h('b',null,'Market → Charts'),' to see the top 20 of the Billboard Hot Country Top 40 Spotify playlist. It is only as current as the playlist\u2019s owner keeps it. It updates itself the first time you open the app after Wednesday 8 AM each week, and you can click ',h('b',null,'\u21bb Refresh'),' any time. The list appears first; album cycle, BPM, and key fill in over the next minute or two.'),
       h('ul',null,
         h('li',null,h('b',null,'Single #'),' — which single from the current album this song is, and how many are out so far.'),
         h('li',null,h('b',null,'Cycle %'),' — an estimate of how far through the album cycle the artist is (time since the album came out plus number of singles). The higher it is, the sooner they are likely to be cutting a new album. ',h('b',null,'Most likely seeking material'),' sorts by it.'),

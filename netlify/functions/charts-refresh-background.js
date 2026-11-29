@@ -1,5 +1,5 @@
 // Background function: name MUST end in "-background" so Netlify runs it async (up to 15 min).
-// Pitch Log "Charts" tab: builds the current top 20 of the MusicRow Country Breakout Chart (Spotify playlist) and enriches each song
+// Pitch Log "Charts" tab: builds the top 20 of a Spotify country-chart playlist and enriches each song
 // (album cycle, single number, BPM, key, tempo, themes). Results are written to
 // pitch_log.pl_chart_cache; the app polls that row.
 //
@@ -15,14 +15,15 @@ const MODEL = 'claude-sonnet-4-6';
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://ydxriywpkkdptwcuqaaj.supabase.co';
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InlkeHJpeXdwa2tkcHR3Y3VxYWFqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg1Njc5NjYsImV4cCI6MjA5NDE0Mzk2Nn0.SYACMatBKKEZV0Wo3rJ6iPSzt0E14qXjT2DieUsG9Zk';
 
-// Spotify playlist "MusicRow Country Breakout Chart" (GrassRoots Promotion). The /embed/ page lists the tracks in order
+// Spotify playlist "Billboard Hot Country Top 40" (kept by a Spotify user, so it is only as current as they keep it).
+// To switch charts, change PLAYLIST_ID. The /embed/ page lists the tracks in order
 // without needing a login, which the normal playlist page does not.
-const PLAYLIST_ID = '2VYW4Cv2tJTDHxetGfXtDw';
+const PLAYLIST_ID = '5KPlGLYDItowwGD9JZOXOm';
 const CHART_URLS = [
   'https://open.spotify.com/embed/playlist/' + PLAYLIST_ID,
   'https://open.spotify.com/playlist/' + PLAYLIST_ID
 ];
-const CHART_NAME = 'MusicRow Country Breakout Chart';
+const CHART_NAME = 'Country chart playlist';
 
 async function saveCache(userId, accessToken, fields) {
   // Error saves leave the previous songs/sources untouched (only status + note change).
@@ -191,7 +192,7 @@ exports.handler = async function (event) {
       if (chartText.length >= 1500) break;
     }
     if (chartText.length < 1500) {
-      const sr = await fcSearch('MusicRow Country Breakout Chart this week top 20', 3, 6000, firecrawlKey);
+      const sr = await fcSearch('Billboard Hot Country Top 40 Spotify playlist this week', 3, 6000, firecrawlKey);
       diag.push('search ' + sr.text.length + ' chars');
       chartText += '\n\n' + sr.text;
       sr.urls.forEach(function (u) { sources.push(u); });
@@ -203,10 +204,10 @@ exports.handler = async function (event) {
     }
 
     const chart = await claudeJson(
-      'The text below is the track list of the Spotify playlist "'+CHART_NAME+'" (a weekly country chart), in chart order. Extract positions 1 through 20 exactly as listed. For songs with several artists, put all artists in "artist" separated by " & ". '
+      'The text below is the track list of the Spotify playlist "'+CHART_NAME+'" (a weekly country chart), in chart order. Track titles may carry suffixes like "(from ...)" - drop those from "title". Ignore non-artist credits such as game or film names. Extract positions 1 through 20 exactly as listed. For songs with several artists, put all artists in "artist" separated by " & ". '
       + 'Do not use memory and do not invent entries. If a field is not shown, use null.\n'
       + 'Return ONLY a JSON array: [{"rank":1,"title":"","artist":"","lastWeek":null,"peak":null,"weeksOnChart":null,"label":null}]\n'
-      + 'Use null for lastWeek, peak, weeksOnChart and label (the playlist does not show them). If a chart date is shown, put it in the FIRST element as "chartDate":"YYYY-MM-DD".\n\n'
+      + 'Use null for lastWeek, peak, weeksOnChart and label (the playlist does not show them). If a chart date is shown, put it in the FIRST element as "chartDate":"YYYY-MM-DD". Also put the playlist title exactly as shown in the FIRST element as "playlistTitle".\n\n'
       + '--- PAGE TEXT ---\n' + chartText,
       3000, anthropicKey);
 
@@ -216,6 +217,7 @@ exports.handler = async function (event) {
       return { statusCode: 200, body: '' };
     }
     const chartDate = str(chart[0] && chart[0].chartDate) || null;
+    const chartName = str(chart[0] && chart[0].playlistTitle) || CHART_NAME;
     let songs = chart.slice(0, 20).map(function (c, i) {
       return {
         rank: num(c.rank) || (i + 1), title: str(c.title), artist: str(c.artist),
@@ -291,7 +293,7 @@ exports.handler = async function (event) {
 
     await saveCache(userId, accessToken, {
       status: 'ready', songs: songs, sources: allUrls,
-      note: chartDate ? CHART_NAME + ', week of ' + chartDate : CHART_NAME
+      note: chartName + (chartDate && chartName.indexOf(chartDate) < 0 ? ', ' + chartDate : '')
     });
   } catch (err) {
     console.log('Charts refresh error:', err.message);
