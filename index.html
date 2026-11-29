@@ -133,9 +133,9 @@
     .pt-row { background: var(--card); border: 1px solid var(--border); border-left: 3px solid var(--blue-hi); border-radius: 12px; padding: 12px 15px; }
     .pt-row.stale { border-left-color: var(--err); }
     .pt-song { font-weight: 600; font-size: 14px; line-height: 1.35; }
-    .pt-srow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pt-srow { display: grid; grid-template-columns: minmax(0,1fr) 78px; align-items: center; gap: 8px; }
     .pt-srow + .pt-srow { margin-top: 5px; }
-    .pt-ssel { font-size: 11px; font-weight: 600; padding: 3px 7px; border-radius: 999px; cursor: pointer; }
+    .pt-ssel { font-size: 11px; font-weight: 600; padding: 3px 7px; border-radius: 999px; cursor: pointer; width: 78px; }
     .pk-wrap { position: relative; flex: 1; min-width: 0; }
     .pk-list { position: absolute; z-index: 20; left: 0; right: 0; top: 100%; margin-top: 3px; max-height: 260px; overflow-y: auto; background: var(--card); border: 1px solid var(--border-s); border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,.35); }
     .pk-item { padding: 8px 11px; cursor: pointer; display: flex; justify-content: space-between; gap: 10px; align-items: baseline; font-size: 13px; }
@@ -849,8 +849,7 @@ function PitchesView(props){
                   songs.length?songs.map(function(sg,i){
                     var sc=STATUS_CFG[sg.status]||STATUS_CFG.sent;
                     return h('div',{key:i,className:'pt-srow'},
-                      h('span',{className:'pt-song'},sg.title),
-                      sg.songId&&h('span',{className:'pt-sub',title:'Linked to your Back.Cat catalog'},'\u266a'),
+                      h('span',{className:'pt-song'},sg.title,sg.songId&&h('span',{className:'pt-sub',title:'Linked to your Back.Cat catalog',style:{marginLeft:6,fontWeight:400}},'\u266a')),
                       h('select',{className:'pt-ssel',value:sg.status,onChange:function(e){onSongStatus(p,i,e.target.value);},'aria-label':'Status for '+sg.title,
                         style:{border:'1px solid '+sc.bo,background:sc.bg,color:sc.co}},
                         Object.entries(STATUS_CFG).map(function(entry){return h('option',{key:entry[0],value:entry[0]},entry[1].label);}))
