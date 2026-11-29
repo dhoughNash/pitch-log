@@ -150,6 +150,7 @@ const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const { useState, useEffect } = React;
+var chartPollId=0;
 const h = React.createElement;
 
 // ── CONSTANTS ─────────────────────────────────────────────────────────────────
@@ -513,6 +514,62 @@ async function triggerWritingHistoryResearch(artist,userId,accessToken){
   });
   if(!r.ok) throw new Error('Could not start research ('+r.status+')');
 }
+
+// ── CHARTS ────────────────────────────────────────────────────────────────────
+var CHART_KEY='hot-country';
+var CHART_STALE_MIN=1440; // auto-refresh at most once a day
+function dbToChart(db){
+  if(!db)return null;
+  return { status:db.status||'ready', songs:Array.isArray(db.songs)?db.songs:[], note:db.note||'', sources:Array.isArray(db.sources)?db.sources:[], fetchedAt:db.fetched_at };
+}
+async function fetchChartCache(){
+  var r=await sb.schema('pitch_log').from('pl_chart_cache').select('*').eq('chart_key',CHART_KEY).maybeSingle();
+  if(r.error)throw r.error;
+  return dbToChart(r.data);
+}
+async function triggerChartRefresh(userId,accessToken){
+  var r=await fetch('/.netlify/functions/charts-refresh-background',{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({userId:userId,accessToken:accessToken})
+  });
+  if(!r.ok) throw new Error('Could not start the chart refresh ('+r.status+')');
+}
+var MONTHS_SHORT=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+function monthsBetween(fromMs,toMs){ return (toMs-fromMs)/(1000*60*60*24*30.44); }
+function fmtMonth(ms){ var d=new Date(ms); return MONTHS_SHORT[d.getUTCMonth()]+' '+d.getUTCFullYear(); }
+// Estimates where an artist is in their album cycle. A typical country cycle runs about 24 months
+// and 3-5 singles. Score = 60% how far through the time window + 40% how many singles are out.
+function cycleInfo(song){
+  var rel=song.albumReleased;
+  var m=rel&&/^(\d{4})-?(\d{2})?-?(\d{2})?$/.exec(rel);
+  var relMs=m?Date.UTC(+m[1],(m[2]?+m[2]:7)-1,m[3]?+m[3]:15):null;
+  var now=Date.now();
+  var singles=song.singlesFromAlbum||song.singleNumber||null;
+  if(!song.album&&!relMs&&!singles) return {known:false};
+  var upcoming=song.albumUpcoming||(relMs&&relMs>now);
+  var months=relMs?Math.max(0,monthsBetween(relMs,now)):null;
+  var agePct=upcoming?0:(months!==null?Math.min(100,months/24*100):null);
+  var singlesPct=singles?Math.min(100,singles/4*100):null;
+  var score;
+  if(upcoming) score=Math.min(15,singlesPct!==null?Math.round(singlesPct*0.15):5);
+  else if(agePct!==null&&singlesPct!==null) score=Math.round(agePct*0.6+singlesPct*0.4);
+  else if(agePct!==null) score=Math.round(agePct*0.8);
+  else score=Math.round(singlesPct*0.8);
+  var stage,signal;
+  if(upcoming){stage='Pre-release';signal='low';}
+  else if(score<25){stage='Early cycle';signal='low';}
+  else if(score<50){stage='Mid cycle';signal='low';}
+  else if(score<70){stage='Late cycle';signal='watch';}
+  else {stage='End of cycle';signal='high';}
+  var win=null;
+  if(relMs&&!upcoming){
+    var a=relMs+18*30.44*864e5,b=relMs+30*30.44*864e5;
+    win=(b<now)?'Overdue — any time':(fmtMonth(Math.max(a,now))+' – '+fmtMonth(b));
+  }
+  return {known:true,upcoming:!!upcoming,months:months,score:score,stage:stage,signal:signal,window:win,singles:singles};
+}
+function normName(x){ return (x||'').toLowerCase().replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim(); }
 
 // ── SHARED COMPONENTS ─────────────────────────────────────────────────────────
 function Badge(props){
@@ -1184,6 +1241,98 @@ function LookingView(props){
 }
 
 // ── HELP VIEW ─────────────────────────────────────────────────────────────────
+function ChartsView(props){
+  var chart=props.chart,busy=props.busy,onRefresh=props.onRefresh,sheetRows=props.sheetRows||[];
+  var _s=useState('rank'),sortBy=_s[0],setSortBy=_s[1];
+  var songs=(chart&&chart.songs)||[];
+  var tipNames=sheetRows.filter(function(r){return r.status==='active'&&r.artistName;}).map(function(r){return normName(r.artistName);}).filter(function(n){return n.length>2;});
+  var rows=songs.map(function(sg){
+    var ci=cycleInfo(sg);
+    var na=normName(sg.artist);
+    var onSheet=tipNames.some(function(n){return na.indexOf(n)>=0;});
+    return {sg:sg,ci:ci,onSheet:onSheet};
+  });
+  if(sortBy==='need') rows=rows.slice().sort(function(a,b){return (b.ci.known?b.ci.score:-1)-(a.ci.known?a.ci.score:-1);});
+  var loading=busy||(chart&&chart.status==='partial');
+  var sigCfg={high:{bg:'var(--ok-bg)',co:'var(--ok)',bo:'var(--ok-bo)',label:'Likely seeking material'},watch:{bg:'var(--hold-bg)',co:'var(--hold-co)',bo:'var(--hold-bo)',label:'Worth a look'},low:{bg:'var(--passed-bg)',co:'var(--passed-co)',bo:'var(--passed-bo)',label:'Not yet'}};
+  var tempoLbl={up:'Up-tempo',mid:'Mid-tempo',down:'Down-tempo'};
+  var fetched=chart&&chart.fetchedAt?new Date(chart.fetchedAt):null;
+
+  function stat(label,val){
+    return h('div',{style:{fontSize:12,color:'var(--text2)'}},h('span',{style:{color:'var(--text3)'}},label+' '),val);
+  }
+  return h('div',null,
+    h('div',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',flexWrap:'wrap',gap:10,marginBottom:6}},
+      h('div',null,
+        h('h1',{style:{fontSize:20,fontWeight:600,margin:0}},'Charts'),
+        h('p',{style:{fontSize:13,color:'var(--text2)',margin:'3px 0 0'}},'Top 20 Hot Country songs, with album-cycle and song details')
+      ),
+      h(Btn,{onClick:onRefresh,disabled:busy,cls:'acc'},busy?'Refreshing…':'↻ Refresh')
+    ),
+    h('p',{style:{fontSize:12,color:'var(--text3)',margin:'0 0 14px'}},
+      (chart&&chart.note?chart.note:'No chart loaded yet.')+(fetched?' · Updated '+fetched.toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'')
+    ),
+    chart&&chart.status==='error'&&h('div',{style:{background:'var(--err-bg)',border:'0.5px solid var(--err-bo)',color:'var(--err)',borderRadius:'var(--radius)',padding:'10px 14px',fontSize:13,marginBottom:14}},chart.note||'Chart refresh failed.'),
+    loading&&h('div',{style:{background:'var(--acc-bg)',border:'0.5px solid var(--acc-bo)',color:'var(--acc)',borderRadius:'var(--radius)',padding:'10px 14px',fontSize:13,marginBottom:14}},
+      songs.length?'Filling in album cycle, BPM and key — this takes a minute or two. You can keep using the app.':'Loading the chart — this takes a minute or two. You can keep using the app.'),
+    !songs.length&&!loading&&(!chart||chart.status!=='error')&&h('div',{className:'empty'},'No chart yet. Tap Refresh to load the current top 20.'),
+    songs.length>0&&h('div',{className:'filter-row',style:{marginBottom:12}},
+      h('button',{onClick:function(){setSortBy('rank');},className:'btn btn-'+(sortBy==='rank'?'acc':'sec')},'Chart order'),
+      h('button',{onClick:function(){setSortBy('need');},className:'btn btn-'+(sortBy==='need'?'acc':'sec')},'Most likely seeking material')
+    ),
+    h('div',{className:'list'},
+      rows.map(function(rw){
+        var sg=rw.sg,ci=rw.ci;
+        var sc=ci.known?sigCfg[ci.signal]:null;
+        var tempo=sg.tempo||(sg.bpm?(sg.bpm>=112?'up':sg.bpm<=82?'down':'mid'):null);
+        return h('div',{key:sg.rank+sg.title,className:'card',style:{padding:'12px 14px',marginBottom:8}},
+          h('div',{style:{display:'flex',gap:12,alignItems:'flex-start',flexWrap:'wrap'}},
+            h('div',{style:{width:30,fontSize:20,fontWeight:600,color:'var(--acc)',fontFamily:"'Bebas Neue',sans-serif",letterSpacing:.5}},sg.rank),
+            h('div',{style:{flex:'1 1 200px',minWidth:180}},
+              h('div',{style:{fontSize:15,fontWeight:600}},sg.title),
+              h('div',{style:{fontSize:13,color:'var(--text2)'}},sg.artist),
+              h('div',{style:{display:'flex',gap:6,flexWrap:'wrap',marginTop:6}},
+                rw.onSheet&&h('span',{className:'chip',style:{background:'var(--info-bg)',color:'var(--info)',borderColor:'var(--info-bo)'}},'On your tip sheets'),
+                sg.weeksOnChart!=null&&h('span',{className:'chip',style:{background:'var(--card2)',color:'var(--text2)',borderColor:'var(--border)'}},sg.weeksOnChart+' wk on chart'),
+                sg.peak!=null&&h('span',{className:'chip',style:{background:'var(--card2)',color:'var(--text2)',borderColor:'var(--border)'}},'Peak '+sg.peak)
+              )
+            ),
+            h('div',{style:{flex:'1.3 1 240px',minWidth:220}},
+              ci.known?h('div',null,
+                h('div',{style:{fontSize:13,fontWeight:500}},
+                  (sg.singleNumber?'Single #'+sg.singleNumber:'Single')+(sg.singlesFromAlbum&&sg.singlesFromAlbum>=(sg.singleNumber||0)?' of '+sg.singlesFromAlbum+' so far':'')),
+                h('div',{style:{fontSize:12,color:'var(--text2)'}},(sg.album?sg.album:'Album unknown')+(sg.albumReleased?' · '+(ci.upcoming?'out ':'')+sg.albumReleased:'')),
+                h('div',{style:{display:'flex',alignItems:'center',gap:8,marginTop:6}},
+                  h('div',{style:{flex:1,height:6,background:'var(--card2)',borderRadius:3,overflow:'hidden',border:'0.5px solid var(--border)'}},
+                    h('div',{style:{width:ci.score+'%',height:'100%',background:'linear-gradient(90deg,var(--blue-hi),var(--blue-lo))'}})),
+                  h('span',{style:{fontSize:12,fontWeight:600,minWidth:34,textAlign:'right'}},ci.score+'%')
+                ),
+                h('div',{style:{display:'flex',gap:6,flexWrap:'wrap',alignItems:'center',marginTop:6}},
+                  h('span',{className:'chip',style:{background:sc.bg,color:sc.co,borderColor:sc.bo}},sc.label),
+                  h('span',{style:{fontSize:12,color:'var(--text2)'}},ci.stage+(ci.months!=null&&!ci.upcoming?' · '+Math.round(ci.months)+' mo in':''))
+                ),
+                ci.window&&h('div',{style:{fontSize:12,color:'var(--text3)',marginTop:4}},'Next-album cuts likely: '+ci.window)
+              ):h('div',{style:{fontSize:12,color:'var(--text3)'}},'Album cycle not found for this song.')
+            ),
+            h('div',{style:{flex:'1 1 170px',minWidth:150,display:'flex',flexDirection:'column',gap:3}},
+              stat('BPM',sg.bpm?String(sg.bpm):'—'),
+              stat('Key',sg.key||'—'),
+              stat('Feel',tempo?tempoLbl[tempo]:'—'),
+              (sg.themes&&sg.themes.length)||sg.mood?h('div',{style:{display:'flex',gap:5,flexWrap:'wrap',marginTop:3}},
+                (sg.themes||[]).map(function(t){return h('span',{key:t,className:'chip',style:{background:'var(--acc-bg)',color:'var(--acc)',borderColor:'var(--acc-bo)'}},t);}),
+                sg.mood&&h('span',{className:'chip',style:{background:'var(--card2)',color:'var(--text2)',borderColor:'var(--border)'}},sg.mood)
+              ):null
+            )
+          ),
+          sg.notes&&h('div',{style:{fontSize:11,color:'var(--text3)',marginTop:8}},sg.notes+(sg.confidence==='low'?' (low confidence)':''))
+        );
+      })
+    ),
+    songs.length>0&&h('p',{style:{fontSize:11,color:'var(--text3)',marginTop:12,lineHeight:1.5}},
+      'Cycle % is an estimate: 60% how far into a typical ~24-month album cycle, 40% how many singles are out (about 4 is typical). BPM, key and themes come from web sources and are blank when not found — treat them as a starting point, not gospel.')
+  );
+}
+
 function HelpSection(props){
   return h('div',{className:'card help-sec'},
     h('h2',null,props.title),
@@ -1220,12 +1369,13 @@ function HelpView(props){
     h('p',{style:{fontSize:13,color:'var(--text2)',margin:'0 0 20px'}},'A quick guide for first-time users. Pitch Log keeps track of the songs you pitch, the people you pitch through, and which artists are looking for songs right now.'),
 
     h(HelpSection,{title:'The big picture'},
-      h('p',null,'The top bar groups everything into two sections, plus a few shortcuts on the right:'),
+      h('p',null,'The top bar groups everything into three sections, plus a few shortcuts on the right:'),
       h('ul',null,
         h('li',null,h('b',null,'Pitching → Pitches'),' — a log of every song you have sent out and what happened to it.'),
         h('li',null,h('b',null,'Pitching → Contacts'),' — the managers, A&R reps, and publishers you pitch through.'),
         h('li',null,h('b',null,'Tip sheets → Who’s Looking'),' — artists who are currently looking for songs, taken from the tip sheets you import.'),
         h('li',null,h('b',null,'Tip sheets → Import'),' — where you upload a tip sheet (Excel file) to fill Who’s Looking.'),
+        h('li',null,h('b',null,'Market → Charts'),' — the current Billboard Hot Country top 20, with where each artist is in their album cycle.'),
         h('li',null,h('b',null,'✦ button (right side)'),' — AI Lookup: searches the web for an artist’s manager, A&R, and publisher.'),
         h('li',null,h('b',null,'? button (right side)'),' — this help guide.'),
         h('li',null,h('b',null,'Round initials button (far right)'),' — your account menu, with the address you are signed in as, Help & guide, and Sign out.')
@@ -1352,6 +1502,16 @@ function HelpView(props){
       )
     ),
 
+    h(HelpSection,{title:'Charts'},
+      h('p',null,'Open ',h('b',null,'Market → Charts'),' to see the current top 20 on Billboard\u2019s Hot Country Songs. It updates itself the first time you open the app each day, and you can click ',h('b',null,'\u21bb Refresh'),' any time. The list appears first; album cycle, BPM, and key fill in over the next minute or two.'),
+      h('ul',null,
+        h('li',null,h('b',null,'Single #'),' — which single from the current album this song is, and how many are out so far.'),
+        h('li',null,h('b',null,'Cycle %'),' — an estimate of how far through the album cycle the artist is (time since the album came out plus number of singles). The higher it is, the sooner they are likely to be cutting a new album. ',h('b',null,'Most likely seeking material'),' sorts by it.'),
+        h('li',null,h('b',null,'BPM, key, feel, themes'),' — pulled from web sources; shown as \u2014 when not found.')
+      ),
+      h('p',null,'These are estimates to help you decide who to pitch, not facts from the label. Refreshes are limited to 15 per day.')
+    ),
+
     h(HelpSection,{title:'AI Lookup'},
       h('p',null,'Don\u2019t know who manages an artist? Open ',h('b',null,'\u2726 AI Lookup'),', type the artist\u2019s name, and click ',h('b',null,'✦ Search'),'. In 10–20 seconds you will see cards for their ',h('b',null,'Manager'),', ',h('b',null,'A&R / Label'),', and ',h('b',null,'Publisher / Creative'),' contact. Click ',h('b',null,'+ Save'),' on a card to add that person to your Contacts.'),
       h('p',null,'There is a limit of ',h('b',null,'20 lookups per day'),'. Always double-check results before reaching out — industry people change jobs often, and AI results can be wrong or out of date.')
@@ -1392,6 +1552,8 @@ function App(){
   var _dl=useState(false),dataLoading=_dl[0],setDataLoading=_dl[1];
   var _ae=useState(''),appError=_ae[0],setAppError=_ae[1];
   var _mo=useState(false),menuOpen=_mo[0],setMenuOpen=_mo[1];
+  var _ch=useState(null),chart=_ch[0],setChart=_ch[1];
+  var _cb=useState(false),chartBusy=_cb[0],setChartBusy=_cb[1];
 
   useEffect(function(){
     if(!menuOpen)return;
@@ -1422,7 +1584,49 @@ function App(){
     }).catch(function(err){setAppError(err.message);}).finally(function(){setDataLoading(false);});
   },[authState,user&&user.id]);
 
+  // Charts: load the saved chart, then refresh it in the background if it is more than a day old.
+  useEffect(function(){
+    if(authState!=='authenticated'||!user)return;
+    var cancelled=false;
+    fetchChartCache().then(function(c){
+      if(cancelled)return;
+      setChart(c);
+      var age=c&&c.fetchedAt?(Date.now()-new Date(c.fetchedAt).getTime())/60000:Infinity;
+      var running=c&&c.status==='partial'&&age<10;
+      if(running) pollChart(c.fetchedAt,0);
+      else if(age>CHART_STALE_MIN||!c||c.status==='error') startChartRefresh(c);
+    }).catch(function(){});
+    return function(){cancelled=true;chartPollId++;};
+  },[authState,user&&user.id]);
+
   function goList(){setView('list');setCurrent(null);}
+
+  function pollChart(prevFetched,attempt){
+    var myId=++chartPollId;
+    setChartBusy(true);
+    (function step(n){
+      if(myId!==chartPollId)return;
+      if(n>90){setChartBusy(false);return;}
+      setTimeout(function(){
+        if(myId!==chartPollId)return;
+        fetchChartCache().then(function(c){
+          if(myId!==chartPollId)return;
+          if(c)setChart(c);
+          if(c&&c.fetchedAt!==prevFetched&&(c.status==='ready'||c.status==='error')){setChartBusy(false);return;}
+          step(n+1);
+        }).catch(function(){step(n+1);});
+      },4000);
+    })(attempt||0);
+  }
+  function startChartRefresh(current){
+    setChartBusy(true);
+    var prev=current&&current.fetchedAt?current.fetchedAt:null;
+    sb.auth.getSession().then(function(sr){
+      var token=sr.data&&sr.data.session&&sr.data.session.access_token;
+      if(!token) throw new Error('Not signed in');
+      return triggerChartRefresh(user.id,token);
+    }).then(function(){pollChart(prev,0);}).catch(function(err){setChartBusy(false);setAppError(err.message);});
+  }
 
   function handleSavePitch(form){
     var op=current?updatePitch(Object.assign({},current,form),user.id):insertPitch(form,user.id);
@@ -1521,6 +1725,10 @@ function App(){
         h('div',null,
           h('div',{className:'hdr-grp-lbl'},'Tip sheets'),
           h('div',{className:'seg'},segBtn('looking','Who’s Looking'),segBtn('import','Import',icoUpload))
+        ),
+        h('div',null,
+          h('div',{className:'hdr-grp-lbl'},'Market'),
+          h('div',{className:'seg'},segBtn('charts','Charts'))
         )
       ),
       h('div',{className:'hdr-right'},
@@ -1550,6 +1758,7 @@ function App(){
       tab==='finder'&&h(FinderView,{existingContacts:contacts,onSaveContact:handleSaveContact,onSwitchTab:function(t){setTab(t);goList();}}),
       tab==='import'&&h(ImportView,{userId:user.id,onSaved:handleSheetImported}),
       tab==='looking'&&h(LookingView,{sheetRows:sheetRows,onArchive:handleArchiveSheetRow,onDelete:handleDeleteSheetRow,onSwitchToImport:function(){setTab('import');goList();},writingStats:writingStats,onResearchWriting:handleResearchWriting,researching:researching,contacts:contacts,onSaveContact:handleSaveContact}),
+      tab==='charts'&&h(ChartsView,{chart:chart,busy:chartBusy,sheetRows:sheetRows,onRefresh:function(){startChartRefresh(chart);}}),
       tab==='help'&&h(HelpView,{onGo:function(t){setTab(t);goList();window.scrollTo(0,0);}})
     )
   );

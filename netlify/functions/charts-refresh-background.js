@@ -1,0 +1,280 @@
+// Background function: name MUST end in "-background" so Netlify runs it async (up to 15 min).
+// Pitch Log "Charts" tab: builds the current Billboard Hot Country top 20 and enriches each song
+// (album cycle, single number, BPM, key, tempo, themes). Results are written to
+// pitch_log.pl_chart_cache; the app polls that row.
+//
+// Needs the same Netlify env vars the writing-history function already uses:
+//   FIRECRAWL_API_KEY, ANTHROPIC_API_KEY
+//
+// Flow: gate (guest list + own 15/day refresh cap) -> scrape chart -> save top 20 ("partial")
+//       -> enrich in batches -> save final ("ready").
+
+const GATE_RPC = 'pitch_log_use_chart_refresh';
+const CHART_KEY = 'hot-country';
+const MODEL = 'claude-sonnet-4-6';
+const SUPABASE_URL = process.env.SUPABASE_URL || 'https://ydxriywpkkdptwcuqaaj.supabase.co';
+const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InlkeHJpeXdwa2tkcHR3Y3VxYWFqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg1Njc5NjYsImV4cCI6MjA5NDE0Mzk2Nn0.SYACMatBKKEZV0Wo3rJ6iPSzt0E14qXjT2DieUsG9Zk';
+
+const CHART_URLS = [
+  'https://www.billboard.com/charts/hot-country-songs/',
+  'https://www.billboard.com/charts/country-airplay/'
+];
+
+async function saveCache(userId, accessToken, fields) {
+  // Error saves leave the previous songs/sources untouched (only status + note change).
+  const row = Object.assign({
+    user_id: userId,
+    chart_key: CHART_KEY,
+    status: 'ready',
+    note: '',
+    fetched_at: new Date().toISOString()
+  }, fields);
+  if (row.status !== 'error') {
+    if (!row.songs) row.songs = [];
+    if (!row.sources) row.sources = [];
+  }
+  const r = await fetch(SUPABASE_URL + '/rest/v1/pl_chart_cache?on_conflict=user_id,chart_key', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'apikey': SUPABASE_ANON_KEY,
+      'Authorization': 'Bearer ' + accessToken,
+      'Content-Profile': 'pitch_log',
+      'Prefer': 'resolution=merge-duplicates,return=minimal'
+    },
+    body: JSON.stringify(row)
+  });
+  if (!r.ok) console.log('Cache save failed:', r.status, await r.text());
+}
+
+async function checkGate(accessToken) {
+  try {
+    const r = await fetch(SUPABASE_URL + '/rest/v1/rpc/' + GATE_RPC, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'apikey': SUPABASE_ANON_KEY,
+        'Authorization': 'Bearer ' + accessToken
+      },
+      body: '{}'
+    });
+    if (r.status === 401) return 'no_access';
+    if (!r.ok) { console.log('Gate RPC failed:', r.status); return 'unavailable'; }
+    let g = (await r.text()).trim();
+    try { g = JSON.parse(g); } catch (e) {}
+    if (typeof g === 'string') g = g.replace(/^"|"$/g, '').trim();
+    if (g === 'ok' || g === 'no_access' || g === 'cap_reached') return g;
+    return 'unavailable';
+  } catch (err) {
+    console.log('Gate RPC error:', err.message);
+    return 'unavailable';
+  }
+}
+
+function withTimeout(ms) {
+  const c = new AbortController();
+  const t = setTimeout(function () { c.abort(); }, ms);
+  return { signal: c.signal, done: function () { clearTimeout(t); } };
+}
+
+async function fcScrape(url, firecrawlKey) {
+  const to = withTimeout(60000);
+  try {
+    const r = await fetch('https://api.firecrawl.dev/v2/scrape', {
+      method: 'POST',
+      signal: to.signal,
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + firecrawlKey },
+      body: JSON.stringify({ url: url, formats: ['markdown'], onlyMainContent: true })
+    });
+    const data = await r.json();
+    if (!data.success) { console.log('Scrape failed:', url, JSON.stringify(data).slice(0, 300)); return ''; }
+    return ((data.data && data.data.markdown) || '').slice(0, 24000);
+  } catch (e) {
+    console.log('Scrape error:', url, e.message);
+    return '';
+  } finally { to.done(); }
+}
+
+async function fcSearch(query, limit, perPage, firecrawlKey) {
+  const to = withTimeout(45000);
+  try {
+    const r = await fetch('https://api.firecrawl.dev/v2/search', {
+      method: 'POST',
+      signal: to.signal,
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + firecrawlKey },
+      body: JSON.stringify({ query: query, limit: limit || 2, scrapeOptions: { formats: [{ type: 'markdown' }] } })
+    });
+    const data = await r.json();
+    if (!data.success) return { text: '', urls: [] };
+    const items = (data.data && data.data.web) || [];
+    return {
+      text: items.map(function (it) {
+        return '### ' + (it.title || it.url) + '\n' + (it.url || '') + '\n' + (it.markdown || it.description || '').slice(0, perPage || 2500);
+      }).join('\n\n'),
+      urls: items.map(function (it) { return it.url; }).filter(Boolean)
+    };
+  } catch (e) {
+    console.log('Search error:', query, e.message);
+    return { text: '', urls: [] };
+  } finally { to.done(); }
+}
+
+async function claudeJson(prompt, maxTokens, anthropicKey) {
+  const to = withTimeout(120000);
+  try {
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      signal: to.signal,
+      headers: { 'Content-Type': 'application/json', 'x-api-key': anthropicKey, 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify({ model: MODEL, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] })
+    });
+    const data = await r.json();
+    if (data.error) { console.log('Anthropic error:', JSON.stringify(data.error)); return null; }
+    const text = (data.content || []).filter(function (b) { return b.type === 'text'; }).map(function (b) { return b.text; }).join('');
+    const m = text.match(/[\[{][\s\S]*[\]}]/);
+    if (!m) return null;
+    try { return JSON.parse(m[0]); } catch (e) { console.log('JSON parse failed:', e.message); return null; }
+  } catch (e) {
+    console.log('Claude call error:', e.message);
+    return null;
+  } finally { to.done(); }
+}
+
+function num(v) { const n = Number(v); return isFinite(n) && v !== null && v !== '' ? n : null; }
+function str(v) { return typeof v === 'string' ? v.trim() : ''; }
+
+exports.handler = async function (event) {
+  let payload;
+  try { payload = JSON.parse(event.body); } catch (e) { return { statusCode: 200, body: '' }; }
+  const userId = payload.userId, accessToken = payload.accessToken;
+  if (!userId || !accessToken) { console.log('Missing userId/accessToken'); return { statusCode: 200, body: '' }; }
+
+  const firecrawlKey = process.env.FIRECRAWL_API_KEY;
+  const anthropicKey = process.env.ANTHROPIC_API_KEY;
+  if (!firecrawlKey || !anthropicKey) {
+    await saveCache(userId, accessToken, { status: 'error', note: 'Charts are not configured on the server (missing API key).' }).catch(function () {});
+    return { statusCode: 200, body: '' };
+  }
+
+  const gate = await checkGate(accessToken);
+  if (gate === 'no_access') return { statusCode: 200, body: '' };
+  if (gate === 'cap_reached') {
+    await saveCache(userId, accessToken, { status: 'error', note: 'Daily chart refresh limit reached (15 per day). Try again tomorrow.' }).catch(function () {});
+    return { statusCode: 200, body: '' };
+  }
+  if (gate !== 'ok') {
+    await saveCache(userId, accessToken, { status: 'error', note: 'Charts are temporarily unavailable. Try again in a moment.' }).catch(function () {});
+    return { statusCode: 200, body: '' };
+  }
+
+  try {
+    // ── 1. Chart ────────────────────────────────────────────────────────────
+    const sources = [];
+    let chartText = await fcScrape(CHART_URLS[0], firecrawlKey);
+    if (chartText) sources.push(CHART_URLS[0]);
+    if (chartText.length < 1500) {
+      const s = await fcSearch('Billboard Hot Country Songs chart this week top 20', 3, 6000, firecrawlKey);
+      chartText += '\n\n' + s.text;
+      s.urls.forEach(function (u) { sources.push(u); });
+    }
+    if (chartText.trim().length < 500) {
+      await saveCache(userId, accessToken, { status: 'error', note: 'Could not read the chart right now. Try Refresh again shortly.' });
+      return { statusCode: 200, body: '' };
+    }
+
+    const chart = await claudeJson(
+      'From the page text below, extract the CURRENT Billboard Hot Country Songs chart, ranks 1 through 20, exactly as printed. '
+      + 'Do not use memory and do not invent entries. If a field is not shown, use null.\n'
+      + 'Return ONLY a JSON array: [{"rank":1,"title":"","artist":"","lastWeek":null,"peak":null,"weeksOnChart":null,"label":null}]\n'
+      + 'Also, if a chart date/week is shown, put it in the FIRST element as "chartDate":"YYYY-MM-DD".\n\n'
+      + '--- PAGE TEXT ---\n' + chartText,
+      3000, anthropicKey);
+
+    if (!Array.isArray(chart) || chart.length < 5) {
+      await saveCache(userId, accessToken, { status: 'error', note: 'Could not read the chart right now. Try Refresh again shortly.' });
+      return { statusCode: 200, body: '' };
+    }
+    const chartDate = str(chart[0] && chart[0].chartDate) || null;
+    let songs = chart.slice(0, 20).map(function (c, i) {
+      return {
+        rank: num(c.rank) || (i + 1), title: str(c.title), artist: str(c.artist),
+        lastWeek: num(c.lastWeek), peak: num(c.peak), weeksOnChart: num(c.weeksOnChart), label: str(c.label) || null,
+        album: null, albumReleased: null, albumUpcoming: false, singleNumber: null, singlesFromAlbum: null,
+        bpm: null, key: null, tempo: null, themes: [], mood: null, confidence: 'low', notes: ''
+      };
+    }).filter(function (s) { return s.title && s.artist; });
+
+    await saveCache(userId, accessToken, {
+      status: 'partial', songs: songs, sources: sources.slice(0, 6),
+      note: 'Chart loaded' + (chartDate ? ' (week of ' + chartDate + ')' : '') + '. Adding album cycle, BPM and key...'
+    });
+
+    // ── 2. Enrichment (batches of 4 songs, run 3 batches at a time) ─────────
+    async function enrichBatch(batch) {
+      const ctxs = await Promise.all(batch.map(async function (s) {
+        const a = await fcSearch(s.artist + ' discography latest album singles ' + (new Date().getFullYear()), 2, 2500, firecrawlKey);
+        const b = await fcSearch('"' + s.title + '" ' + s.artist + ' BPM key tempo songbpm', 2, 1200, firecrawlKey);
+        return { s: s, a: a, b: b };
+      }));
+      const notes = ctxs.map(function (c, i) {
+        return '=== SONG ' + i + ': "' + c.s.title + '" by ' + c.s.artist + ' ===\n'
+          + '[ALBUM / SINGLES NOTES]\n' + (c.a.text || 'none') + '\n[BPM / KEY NOTES]\n' + (c.b.text || 'none');
+      }).join('\n\n');
+      const out = await claudeJson(
+        'Today is ' + new Date().toISOString().slice(0, 10) + '. Using ONLY the research notes below, fill in details for each charting country song. '
+        + 'RULES: never guess. If the notes do not support a value, use null. Only cite BPM/key if a notes page states it for THIS song. '
+        + 'For "album": the album (or EP/project) this song is a single from. "albumReleased": its release date as YYYY-MM-DD or YYYY-MM (null if unknown). '
+        + '"albumUpcoming": true if the album is announced but not yet released. "singleNumber": which official single from that album this song is (1 = lead single). '
+        + '"singlesFromAlbum": how many singles from that album have been released so far INCLUDING this one. '
+        + '"tempo": "up" (fast/energetic), "mid", or "down" (ballad/slow) - base on BPM if known, else notes, else null. '
+        + '"themes": 1-3 short subject tags (e.g. "heartbreak","small town","drinking","love","faith","party","nostalgia") only if clear from notes or the title. '
+        + '"mood": one or two words or null. "confidence": high|medium|low for the album/single info. "notes": one short sentence on anything uncertain.\n'
+        + 'Return ONLY a JSON array, one object per song in order: '
+        + '[{"i":0,"album":null,"albumReleased":null,"albumUpcoming":false,"singleNumber":null,"singlesFromAlbum":null,"bpm":null,"key":null,"tempo":null,"themes":[],"mood":null,"confidence":"low","notes":""}]\n\n'
+        + notes,
+        2500, anthropicKey);
+      const urls = [];
+      ctxs.forEach(function (c) { c.a.urls.concat(c.b.urls).forEach(function (u) { urls.push(u); }); });
+      return { out: out, batch: batch, urls: urls };
+    }
+
+    const batches = [];
+    for (let i = 0; i < songs.length; i += 4) batches.push(songs.slice(i, i + 4));
+    const allUrls = sources.slice();
+    for (let i = 0; i < batches.length; i += 3) {
+      const results = await Promise.all(batches.slice(i, i + 3).map(enrichBatch));
+      results.forEach(function (res) {
+        res.urls.forEach(function (u) { if (allUrls.length < 40 && allUrls.indexOf(u) < 0) allUrls.push(u); });
+        if (!Array.isArray(res.out)) return;
+        res.out.forEach(function (e) {
+          const s = res.batch[num(e.i)];
+          if (!s) return;
+          s.album = str(e.album) || null;
+          s.albumReleased = /^\d{4}(-\d{2}){0,2}$/.test(str(e.albumReleased)) ? str(e.albumReleased) : null;
+          s.albumUpcoming = e.albumUpcoming === true;
+          s.singleNumber = num(e.singleNumber);
+          s.singlesFromAlbum = num(e.singlesFromAlbum);
+          const bpm = num(e.bpm);
+          s.bpm = bpm && bpm >= 40 && bpm <= 220 ? Math.round(bpm) : null;
+          s.key = str(e.key) || null;
+          s.tempo = ['up', 'mid', 'down'].indexOf(e.tempo) >= 0 ? e.tempo : null;
+          s.themes = Array.isArray(e.themes) ? e.themes.map(str).filter(Boolean).slice(0, 3) : [];
+          s.mood = str(e.mood) || null;
+          s.confidence = ['high', 'medium', 'low'].indexOf(e.confidence) >= 0 ? e.confidence : 'low';
+          s.notes = str(e.notes);
+        });
+      });
+      // progressive save so the app fills in as batches finish
+      await saveCache(userId, accessToken, { status: 'partial', songs: songs, sources: allUrls, note: 'Adding album cycle, BPM and key...' });
+    }
+
+    await saveCache(userId, accessToken, {
+      status: 'ready', songs: songs, sources: allUrls,
+      note: chartDate ? 'Billboard Hot Country Songs, week of ' + chartDate : 'Billboard Hot Country Songs'
+    });
+  } catch (err) {
+    console.log('Charts refresh error:', err.message);
+    await saveCache(userId, accessToken, { status: 'error', note: 'Chart refresh failed: ' + err.message }).catch(function () {});
+  }
+  return { statusCode: 200, body: '' };
+};
