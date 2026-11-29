@@ -637,6 +637,11 @@ function LoginScreen(){
 }
 
 // ── PITCHES VIEW ──────────────────────────────────────────────────────────────
+// A pitch can cover several songs. They are stored in the single song_title column, one per line,
+// so existing single-song pitches keep working unchanged and no database change is needed.
+function splitSongs(str){ return (str||'').split('\n').map(function(x){return x.trim();}).filter(Boolean); }
+function joinSongs(arr){ return arr.map(function(x){return x.trim();}).filter(Boolean).join('\n'); }
+
 function PitchesView(props){
   var pitches=props.pitches,contacts=props.contacts,onNew=props.onNew,onEdit=props.onEdit,onDelete=props.onDelete,onStatus=props.onStatus;
   var _f=useState('all'),filter=_f[0],setFilter=_f[1];
@@ -690,7 +695,7 @@ function PitchesView(props){
             return h('div',{key:p.id,className:'list-item'},
               h('div',{style:{flex:1,minWidth:0}},
                 h('div',{style:{display:'flex',alignItems:'center',gap:8,marginBottom:4,flexWrap:'wrap'}},
-                  h('span',{style:{fontWeight:600,fontSize:15}},p.songTitle||'Untitled'),
+                  splitSongs(p.songTitle).length?splitSongs(p.songTitle).map(function(t,i){return h('span',{key:i,style:{fontWeight:600,fontSize:15}},i>0&&h('span',{style:{fontWeight:400,color:'var(--text3)',margin:'0 6px'}},'+'),t);}):h('span',{style:{fontWeight:600,fontSize:15}},'Untitled'),
                   h(Badge,{status:p.status}),
                   stale&&h('span',{style:{fontSize:10,background:'var(--err-bg)',color:'var(--err)',border:'0.5px solid var(--err-bo)',borderRadius:4,padding:'2px 6px',fontWeight:600}},'\u26A0 '+age+'d — follow up')
                 ),
@@ -721,7 +726,18 @@ function PitchForm(props){
   var pitch=props.pitch,contacts=props.contacts,onSave=props.onSave,onCancel=props.onCancel;
   var _f=useState(function(){return pitch||{songTitle:'',artistTarget:'',contactId:'',dateSent:new Date().toISOString().slice(0,10),status:'sent',notes:''};});
   var form=_f[0],setForm=_f[1];
+  var _sg=useState(function(){var a=splitSongs(pitch&&pitch.songTitle);return a.length?a:[''];}),songs=_sg[0],setSongs=_sg[1];
+  var _fl=useState(false),focusLast=_fl[0],setFocusLast=_fl[1];
   function set(k,v){setForm(function(f){var o=Object.assign({},f);o[k]=v;return o;});}
+  function setSong(i,v){setSongs(function(a){var n=a.slice();n[i]=v;return n;});}
+  function addSong(){setSongs(function(a){return a.concat(['']);});setFocusLast(true);}
+  function removeSong(i){setSongs(function(a){var n=a.filter(function(_,j){return j!==i;});return n.length?n:[''];});}
+  useEffect(function(){
+    if(!focusLast)return;
+    var els=document.querySelectorAll('.song-inp');
+    if(els.length)els[els.length-1].focus();
+    setFocusLast(false);
+  },[focusLast]);
   return h('div',null,
     h('div',{style:{display:'flex',alignItems:'center',gap:12,marginBottom:22}},
       h('button',{onClick:onCancel,style:{background:'none',border:'none',color:'var(--text2)',cursor:'pointer',fontSize:13}},'← Back'),
@@ -729,7 +745,18 @@ function PitchForm(props){
     ),
     h('div',{className:'card'},
       h('div',{className:'grid2'},
-        h('div',{className:'span2'},h('label',{className:'lbl'},'Song title'),h('input',{className:'inp',value:form.songTitle,onChange:function(e){set('songTitle',e.target.value);},placeholder:'The song you pitched'})),
+        h('div',{className:'span2'},h('label',{className:'lbl'},songs.length>1?'Songs':'Song title'),
+          songs.map(function(t,i){
+            var last=i===songs.length-1;
+            return h('div',{key:i,style:{display:'flex',gap:6,alignItems:'center',marginBottom:last?0:6}},
+              h('input',{className:'inp song-inp',value:t,style:{flex:1},onChange:function(e){setSong(i,e.target.value);},
+                onKeyDown:function(e){if(e.key==='Enter'){e.preventDefault();if(t.trim())addSong();}},
+                placeholder:i===0?'The song you pitched':'Another song in this pitch'}),
+              songs.length>1&&h('button',{type:'button',className:'btn btn-sec',title:'Remove this song','aria-label':'Remove this song',onClick:function(){removeSong(i);},style:{padding:'8px 11px'}},'\u00d7'),
+              last&&h('button',{type:'button',className:'btn btn-acc',title:'Add another song to this pitch','aria-label':'Add another song',onClick:addSong,style:{padding:'8px 13px',fontWeight:600}},'+')
+            );
+          })
+        ),
         h('div',null,h('label',{className:'lbl'},'Target artist'),h('input',{className:'inp',value:form.artistTarget,onChange:function(e){set('artistTarget',e.target.value);},placeholder:'Cody Johnson, Riley Green...'})),
         h('div',null,h('label',{className:'lbl'},'Status'),h('select',{className:'inp',value:form.status,onChange:function(e){set('status',e.target.value);}},
           Object.entries(STATUS_CFG).map(function(entry){return h('option',{key:entry[0],value:entry[0]},entry[1].label);})
@@ -744,7 +771,7 @@ function PitchForm(props){
     ),
     h('div',{style:{display:'flex',justifyContent:'flex-end',gap:8,marginTop:8}},
       h('button',{onClick:onCancel,style:{background:'none',border:'none',color:'var(--text2)',cursor:'pointer',padding:'8px 14px'}},'Cancel'),
-      h(Btn,{onClick:function(){onSave(form);},cls:'acc',style:{fontSize:14,padding:'8px 20px'}},'Save pitch')
+      h(Btn,{onClick:function(){onSave(Object.assign({},form,{songTitle:joinSongs(songs)}));},cls:'acc',style:{fontSize:14,padding:'8px 20px'}},'Save pitch')
     )
   );
 }
