@@ -517,7 +517,16 @@ async function triggerWritingHistoryResearch(artist,userId,accessToken){
 
 // ── CHARTS ────────────────────────────────────────────────────────────────────
 var CHART_KEY='hot-country';
-var CHART_STALE_MIN=1440; // auto-refresh at most once a day
+var CHART_REFRESH_DOW=2, CHART_REFRESH_HOUR=8; // auto-refresh weekly: Tuesday 8:00 AM local time
+// Most recent Tuesday 8 AM (local) that has already passed. A chart saved before then is out of date.
+function lastChartRefreshPoint(){
+  var d=new Date();
+  d.setHours(CHART_REFRESH_HOUR,0,0,0);
+  var back=(d.getDay()-CHART_REFRESH_DOW+7)%7;
+  d.setDate(d.getDate()-back);
+  if(d.getTime()>Date.now()) d.setDate(d.getDate()-7);
+  return d.getTime();
+}
 function dbToChart(db){
   if(!db)return null;
   return { status:db.status||'ready', songs:Array.isArray(db.songs)?db.songs:[], note:db.note||'', sources:Array.isArray(db.sources)?db.sources:[], fetchedAt:db.fetched_at };
@@ -1503,7 +1512,7 @@ function HelpView(props){
     ),
 
     h(HelpSection,{title:'Charts'},
-      h('p',null,'Open ',h('b',null,'Market → Charts'),' to see the current top 20 on Billboard\u2019s Hot Country Songs. It updates itself the first time you open the app each day, and you can click ',h('b',null,'\u21bb Refresh'),' any time. The list appears first; album cycle, BPM, and key fill in over the next minute or two.'),
+      h('p',null,'Open ',h('b',null,'Market → Charts'),' to see the current top 20 on Billboard\u2019s Hot Country Songs. It updates itself the first time you open the app after Tuesday 8 AM each week, and you can click ',h('b',null,'\u21bb Refresh'),' any time. The list appears first; album cycle, BPM, and key fill in over the next minute or two.'),
       h('ul',null,
         h('li',null,h('b',null,'Single #'),' — which single from the current album this song is, and how many are out so far.'),
         h('li',null,h('b',null,'Cycle %'),' — an estimate of how far through the album cycle the artist is (time since the album came out plus number of singles). The higher it is, the sooner they are likely to be cutting a new album. ',h('b',null,'Most likely seeking material'),' sorts by it.'),
@@ -1584,17 +1593,17 @@ function App(){
     }).catch(function(err){setAppError(err.message);}).finally(function(){setDataLoading(false);});
   },[authState,user&&user.id]);
 
-  // Charts: load the saved chart, then refresh it in the background if it is more than a day old.
+  // Charts: load the saved chart, then refresh it in the background if it was saved before the latest Tuesday 8 AM.
   useEffect(function(){
     if(authState!=='authenticated'||!user)return;
     var cancelled=false;
     fetchChartCache().then(function(c){
       if(cancelled)return;
       setChart(c);
-      var age=c&&c.fetchedAt?(Date.now()-new Date(c.fetchedAt).getTime())/60000:Infinity;
-      var running=c&&c.status==='partial'&&age<10;
+      var fetchedMs=c&&c.fetchedAt?new Date(c.fetchedAt).getTime():0;
+      var running=c&&c.status==='partial'&&(Date.now()-fetchedMs)<10*60000;
       if(running) pollChart(c.fetchedAt,0);
-      else if(age>CHART_STALE_MIN||!c||c.status==='error') startChartRefresh(c);
+      else if(!c||c.status==='error'||fetchedMs<lastChartRefreshPoint()) startChartRefresh(c);
     }).catch(function(){});
     return function(){cancelled=true;chartPollId++;};
   },[authState,user&&user.id]);
