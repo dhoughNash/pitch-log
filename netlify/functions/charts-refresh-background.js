@@ -1,5 +1,5 @@
 // Background function: name MUST end in "-background" so Netlify runs it async (up to 15 min).
-// Pitch Log "Charts" tab: builds the current Billboard Hot Country top 20 and enriches each song
+// Pitch Log "Charts" tab: builds the current top 20 of the MusicRow Country Breakout Chart (Spotify playlist) and enriches each song
 // (album cycle, single number, BPM, key, tempo, themes). Results are written to
 // pitch_log.pl_chart_cache; the app polls that row.
 //
@@ -15,10 +15,14 @@ const MODEL = 'claude-sonnet-4-6';
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://ydxriywpkkdptwcuqaaj.supabase.co';
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InlkeHJpeXdwa2tkcHR3Y3VxYWFqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg1Njc5NjYsImV4cCI6MjA5NDE0Mzk2Nn0.SYACMatBKKEZV0Wo3rJ6iPSzt0E14qXjT2DieUsG9Zk';
 
+// Spotify playlist "MusicRow Country Breakout Chart" (GrassRoots Promotion). The /embed/ page lists the tracks in order
+// without needing a login, which the normal playlist page does not.
+const PLAYLIST_ID = '2VYW4Cv2tJTDHxetGfXtDw';
 const CHART_URLS = [
-  'https://www.billboard.com/charts/hot-country-songs/',
-  'https://www.billboard.com/charts/country-airplay/'
+  'https://open.spotify.com/embed/playlist/' + PLAYLIST_ID,
+  'https://open.spotify.com/playlist/' + PLAYLIST_ID
 ];
+const CHART_NAME = 'MusicRow Country Breakout Chart';
 
 async function saveCache(userId, accessToken, fields) {
   // Error saves leave the previous songs/sources untouched (only status + note change).
@@ -84,7 +88,7 @@ async function fcScrape(url, firecrawlKey) {
       method: 'POST',
       signal: to.signal,
       headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + firecrawlKey },
-      // proxy:'auto' retries with a stealth proxy only if the normal one is blocked (sites like Billboard often block)
+      // proxy:'auto' retries with a stealth proxy only if the normal one is blocked (some sites block normal scrapers)
       body: JSON.stringify({ url: url, formats: ['markdown'], onlyMainContent: true, proxy: 'auto', waitFor: 2000 })
     });
     const raw = await r.text();
@@ -179,19 +183,18 @@ exports.handler = async function (event) {
     const sources = [];
     const diag = [];
     let chartText = '';
-    const sc = await fcScrape(CHART_URLS[0], firecrawlKey);
-    chartText = sc.text;
-    if (chartText) sources.push(CHART_URLS[0]);
-    diag.push('scrape ' + sc.text.length + ' chars' + (sc.why ? ' (' + sc.why + ')' : ''));
+    for (const u of CHART_URLS) {
+      const sc = await fcScrape(u, firecrawlKey);
+      diag.push('scrape ' + sc.text.length + ' chars' + (sc.why ? ' (' + sc.why + ')' : ''));
+      if (sc.text.length > chartText.length) chartText = sc.text;
+      if (sc.text) sources.push(u);
+      if (chartText.length >= 1500) break;
+    }
     if (chartText.length < 1500) {
-      const qs = ['Billboard Hot Country Songs chart this week top 20', 'Country Aircheck OR Music Row country chart this week top 20 songs'];
-      for (const q of qs) {
-        const sr = await fcSearch(q, 3, 6000, firecrawlKey);
-        diag.push('search "' + q.slice(0, 22) + '..." ' + sr.text.length + ' chars');
-        chartText += '\n\n' + sr.text;
-        sr.urls.forEach(function (u) { sources.push(u); });
-        if (chartText.length > 6000) break;
-      }
+      const sr = await fcSearch('MusicRow Country Breakout Chart this week top 20', 3, 6000, firecrawlKey);
+      diag.push('search ' + sr.text.length + ' chars');
+      chartText += '\n\n' + sr.text;
+      sr.urls.forEach(function (u) { sources.push(u); });
     }
     console.log('Chart text diagnostics:', diag.join(' | '));
     if (chartText.trim().length < 500) {
@@ -200,10 +203,10 @@ exports.handler = async function (event) {
     }
 
     const chart = await claudeJson(
-      'From the page text below, extract the CURRENT country music chart (Billboard Hot Country Songs if present), ranks 1 through 20, exactly as printed. '
+      'The text below is the track list of the Spotify playlist "'+CHART_NAME+'" (a weekly country chart), in chart order. Extract positions 1 through 20 exactly as listed. For songs with several artists, put all artists in "artist" separated by " & ". '
       + 'Do not use memory and do not invent entries. If a field is not shown, use null.\n'
       + 'Return ONLY a JSON array: [{"rank":1,"title":"","artist":"","lastWeek":null,"peak":null,"weeksOnChart":null,"label":null}]\n'
-      + 'Also, if a chart date/week is shown, put it in the FIRST element as "chartDate":"YYYY-MM-DD".\n\n'
+      + 'Use null for lastWeek, peak, weeksOnChart and label (the playlist does not show them). If a chart date is shown, put it in the FIRST element as "chartDate":"YYYY-MM-DD".\n\n'
       + '--- PAGE TEXT ---\n' + chartText,
       3000, anthropicKey);
 
@@ -288,7 +291,7 @@ exports.handler = async function (event) {
 
     await saveCache(userId, accessToken, {
       status: 'ready', songs: songs, sources: allUrls,
-      note: chartDate ? 'Billboard Hot Country Songs, week of ' + chartDate : 'Billboard Hot Country Songs'
+      note: chartDate ? CHART_NAME + ', week of ' + chartDate : CHART_NAME
     });
   } catch (err) {
     console.log('Charts refresh error:', err.message);
