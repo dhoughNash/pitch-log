@@ -1310,6 +1310,7 @@ function LookingView(props){
 function ChartsView(props){
   var chart=props.chart,busy=props.busy,onRefresh=props.onRefresh,sheetRows=props.sheetRows||[];
   var _s=useState('rank'),sortBy=_s[0],setSortBy=_s[1];
+  var _sd=useState(1),sortDir=_sd[0],setSortDir=_sd[1]; // 1 = ascending (default), -1 = descending
   var songs=(chart&&chart.songs)||[];
   var tipNames=sheetRows.filter(function(r){return r.status==='active'&&r.artistName;}).map(function(r){return normName(r.artistName);}).filter(function(n){return n.length>2;});
   var rows=songs.map(function(sg){
@@ -1319,10 +1320,36 @@ function ChartsView(props){
     return {sg:sg,ci:ci,onSheet:onSheet};
   });
   var sigRank={high:3,watch:2,low:1};
-  if(sortBy==='need') rows=rows.slice().sort(function(a,b){
-    var d=(b.ci.known?sigRank[b.ci.signal]:0)-(a.ci.known?sigRank[a.ci.signal]:0);
-    return d||(a.sg.rank-b.sg.rank);
-  });
+  var keyOrder=function(k){ // sort keys musically: C, C#, D ... then major before minor
+    var m=/^([A-Ga-g])\s*(#|\u266f|b|\u266d)?\s*(.*)$/.exec(k||'');
+    if(!m) return null;
+    var base={C:0,D:2,E:4,F:5,G:7,A:9,B:11}[m[1].toUpperCase()];
+    var acc=m[2]==='#'||m[2]==='\u266f'?1:(m[2]==='b'||m[2]==='\u266d'?-1:0);
+    return ((base+acc+12)%12)*2+(/min/i.test(m[3])?1:0);
+  };
+  var sortVals={
+    rank:function(r){return r.sg.rank;},
+    artist:function(r){return (r.sg.artist||'').toLowerCase();},
+    title:function(r){return (r.sg.title||'').toLowerCase();},
+    bpm:function(r){return r.sg.bpm;},
+    key:function(r){return keyOrder(r.sg.key);},
+    cycle:function(r){return r.ci.known?r.ci.score:null;},
+    need:function(r){return r.ci.known?-sigRank[r.ci.signal]:null;} // best first when ascending
+  };
+  if(sortBy!=='rank'||sortDir!==1){
+    var vf=sortVals[sortBy];
+    rows=rows.slice().sort(function(a,b){
+      var x=vf(a),y=vf(b);
+      var xn=x===null||x===undefined,yn=y===null||y===undefined;
+      if(xn!==yn) return xn?1:-1; // blanks always last
+      var d=(xn&&yn)?0:(x<y?-1:x>y?1:0);
+      return d*sortDir||(a.sg.rank-b.sg.rank);
+    });
+  }
+  function clickSort(k){
+    if(k===sortBy) setSortDir(function(d){return -d;});
+    else {setSortBy(k);setSortDir(1);}
+  }
   var loading=busy||(chart&&chart.status==='partial');
   var sigCfg={high:{bg:'var(--ok-bg)',co:'var(--ok)',bo:'var(--ok-bo)',label:'Prime pitch window'},watch:{bg:'var(--hold-bg)',co:'var(--hold-co)',bo:'var(--hold-bo)',label:'Worth a look'},low:{bg:'var(--passed-bg)',co:'var(--passed-co)',bo:'var(--passed-bo)',label:'Not now'}};
   var tempoLbl={up:'Up-tempo',mid:'Mid-tempo',down:'Down-tempo'};
@@ -1346,9 +1373,13 @@ function ChartsView(props){
     loading&&h('div',{style:{background:'var(--acc-bg)',border:'0.5px solid var(--acc-bo)',color:'var(--acc)',borderRadius:'var(--radius)',padding:'10px 14px',fontSize:13,marginBottom:14}},
       songs.length?'Filling in album cycle, BPM and key — this takes a minute or two. You can keep using the app.':'Loading the chart — this takes a minute or two. You can keep using the app.'),
     !songs.length&&!loading&&(!chart||chart.status!=='error')&&h('div',{className:'empty'},'No chart yet. Tap Refresh to load the current top 20.'),
-    songs.length>0&&h('div',{className:'filter-row',style:{marginBottom:12}},
-      h('button',{onClick:function(){setSortBy('rank');},className:'btn btn-'+(sortBy==='rank'?'acc':'sec')},'Chart order'),
-      h('button',{onClick:function(){setSortBy('need');},className:'btn btn-'+(sortBy==='need'?'acc':'sec')},'Best to pitch now')
+    songs.length>0&&h('div',{className:'filter-row',style:{marginBottom:12,alignItems:'center'}},
+      h('span',{style:{fontSize:12,color:'var(--text3)',marginRight:2}},'Sort by'),
+      [['rank','Chart position'],['artist','Artist'],['title','Title'],['bpm','BPM'],['key','Key'],['cycle','% of album cycle'],['need','Best to pitch now']].map(function(o){
+        var on=sortBy===o[0];
+        return h('button',{key:o[0],onClick:function(){clickSort(o[0]);},className:'btn btn-'+(on?'acc':'sec'),title:on?'Click again to reverse':'Sort by '+o[1]},
+          o[1]+(on?(sortDir===1?' \u2191':' \u2193'):''));
+      })
     ),
     h('div',{className:'list'},
       rows.map(function(rw){
