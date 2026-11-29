@@ -1478,7 +1478,6 @@ function HelpView(props){
         h('li',null,h('b',null,'Tip sheets → Import'),' — where you upload a tip sheet (Excel file) to fill Who’s Looking.'),
         h('li',null,h('b',null,'Market → Charts'),' — the top 20 of a country chart kept as a Spotify playlist (Billboard Hot Country Top 40), with where each artist is in their album cycle.'),
         h('li',null,h('b',null,'✦ button (right side)'),' — AI Lookup: searches the web for an artist’s manager, A&R, and publisher.'),
-        h('li',null,h('b',null,'? button (right side)'),' — this help guide.'),
         h('li',null,h('b',null,'Round initials button (far right)'),' — your account menu, with the address you are signed in as, Help & guide, and Sign out.')
       ),
       h('p',null,'Clicking the ',h('b',null,'Pitch Log'),' logo at the top left always takes you back to Pitches.')
@@ -1835,7 +1834,6 @@ function App(){
       ),
       h('div',{className:'hdr-right'},
         h('button',{type:'button',className:'icon-btn ai'+(tab==='finder'?' on':''),title:'AI Lookup','aria-label':'AI Lookup',onClick:function(){go('finder');}},icoSpark),
-        h('button',{type:'button',className:'icon-btn'+(tab==='help'?' on':''),title:'Help','aria-label':'Help',onClick:function(){go('help');}},icoHelp(18)),
         h('button',{type:'button',className:'acct-btn','aria-haspopup':'menu','aria-expanded':menuOpen,'aria-label':'Account menu',onClick:function(){setMenuOpen(function(v){return !v;});}},
           h('span',{className:'acct-av'},initials),
           chevron
