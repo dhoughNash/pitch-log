@@ -78,20 +78,27 @@ function withTimeout(ms) {
 }
 
 async function fcScrape(url, firecrawlKey) {
-  const to = withTimeout(60000);
+  const to = withTimeout(90000);
   try {
     const r = await fetch('https://api.firecrawl.dev/v2/scrape', {
       method: 'POST',
       signal: to.signal,
       headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + firecrawlKey },
-      body: JSON.stringify({ url: url, formats: ['markdown'], onlyMainContent: true })
+      // proxy:'auto' retries with a stealth proxy only if the normal one is blocked (sites like Billboard often block)
+      body: JSON.stringify({ url: url, formats: ['markdown'], onlyMainContent: true, proxy: 'auto', waitFor: 2000 })
     });
-    const data = await r.json();
-    if (!data.success) { console.log('Scrape failed:', url, JSON.stringify(data).slice(0, 300)); return ''; }
-    return ((data.data && data.data.markdown) || '').slice(0, 24000);
+    const raw = await r.text();
+    let data = {};
+    try { data = JSON.parse(raw); } catch (e) {}
+    if (!r.ok || !data.success) {
+      const why = 'Firecrawl scrape HTTP ' + r.status + ': ' + ((data.error || raw || '').toString().slice(0, 160));
+      console.log(why);
+      return { text: '', why: why };
+    }
+    return { text: ((data.data && data.data.markdown) || '').slice(0, 30000), why: '' };
   } catch (e) {
     console.log('Scrape error:', url, e.message);
-    return '';
+    return { text: '', why: 'Firecrawl scrape error: ' + e.message };
   } finally { to.done(); }
 }
 
@@ -170,20 +177,30 @@ exports.handler = async function (event) {
   try {
     // ── 1. Chart ────────────────────────────────────────────────────────────
     const sources = [];
-    let chartText = await fcScrape(CHART_URLS[0], firecrawlKey);
+    const diag = [];
+    let chartText = '';
+    const sc = await fcScrape(CHART_URLS[0], firecrawlKey);
+    chartText = sc.text;
     if (chartText) sources.push(CHART_URLS[0]);
+    diag.push('scrape ' + sc.text.length + ' chars' + (sc.why ? ' (' + sc.why + ')' : ''));
     if (chartText.length < 1500) {
-      const s = await fcSearch('Billboard Hot Country Songs chart this week top 20', 3, 6000, firecrawlKey);
-      chartText += '\n\n' + s.text;
-      s.urls.forEach(function (u) { sources.push(u); });
+      const qs = ['Billboard Hot Country Songs chart this week top 20', 'Country Aircheck OR Music Row country chart this week top 20 songs'];
+      for (const q of qs) {
+        const sr = await fcSearch(q, 3, 6000, firecrawlKey);
+        diag.push('search "' + q.slice(0, 22) + '..." ' + sr.text.length + ' chars');
+        chartText += '\n\n' + sr.text;
+        sr.urls.forEach(function (u) { sources.push(u); });
+        if (chartText.length > 6000) break;
+      }
     }
+    console.log('Chart text diagnostics:', diag.join(' | '));
     if (chartText.trim().length < 500) {
-      await saveCache(userId, accessToken, { status: 'error', note: 'Could not read the chart right now. Try Refresh again shortly.' });
+      await saveCache(userId, accessToken, { status: 'error', note: 'Could not get chart text. ' + diag.join('; ') });
       return { statusCode: 200, body: '' };
     }
 
     const chart = await claudeJson(
-      'From the page text below, extract the CURRENT Billboard Hot Country Songs chart, ranks 1 through 20, exactly as printed. '
+      'From the page text below, extract the CURRENT country music chart (Billboard Hot Country Songs if present), ranks 1 through 20, exactly as printed. '
       + 'Do not use memory and do not invent entries. If a field is not shown, use null.\n'
       + 'Return ONLY a JSON array: [{"rank":1,"title":"","artist":"","lastWeek":null,"peak":null,"weeksOnChart":null,"label":null}]\n'
       + 'Also, if a chart date/week is shown, put it in the FIRST element as "chartDate":"YYYY-MM-DD".\n\n'
@@ -191,7 +208,8 @@ exports.handler = async function (event) {
       3000, anthropicKey);
 
     if (!Array.isArray(chart) || chart.length < 5) {
-      await saveCache(userId, accessToken, { status: 'error', note: 'Could not read the chart right now. Try Refresh again shortly.' });
+      console.log('Chart parse failed. Text start:', chartText.slice(0, 300));
+      await saveCache(userId, accessToken, { status: 'error', note: 'Got ' + chartText.length + ' chars of chart text but could not read a top 20 from it (' + diag.join('; ') + ').' });
       return { statusCode: 200, body: '' };
     }
     const chartDate = str(chart[0] && chart[0].chartDate) || null;
