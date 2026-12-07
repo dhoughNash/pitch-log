@@ -481,7 +481,7 @@ async function patchSongStatus(p,index,status,userId){
 }
 // Back.Cat catalog (read-only from here). Needs the 'catalog' app access; if missing this just returns an empty list.
 async function fetchCatalog(){
-  var r=await sb.schema('song_like_this').from('songs').select('id,title,status,starred,bpm,song_key,vocal_gender,tempo_feel,sub_genres,topics,moods').order('title',{ascending:true}).limit(2000);
+  var r=await sb.schema('song_like_this').from('songs').select('id,title,status,starred,demo_url,bpm,song_key,vocal_gender,tempo_feel,sub_genres,topics,moods').order('title',{ascending:true}).limit(2000);
   if(r.error)throw r.error;
   return r.data||[];
 }
@@ -947,7 +947,8 @@ function SongPick(props){
   );
 }
 function PitchForm(props){
-  var pitch=props.pitch,contacts=props.contacts,onSave=props.onSave,onCancel=props.onCancel,pitches=props.pitches||[],catalog=props.catalog||[],prefill=props.prefill;
+  var pitch=props.pitch,contacts=props.contacts,onSave=props.onSave,onCancel=props.onCancel,pitches=props.pitches||[],catalog=props.catalog||[],prefill=props.prefill,onSaveContact=props.onSaveContact;
+  var _nc=useState(null),newC=_nc[0],setNewC=_nc[1];
   var _f=useState(function(){return pitch||{songTitle:'',artistTarget:(prefill&&prefill.artistTarget)||'',contactId:'',dateSent:new Date().toISOString().slice(0,10),status:'sent',notes:''};});
   var form=_f[0],setForm=_f[1];
   var _sg=useState(function(){
@@ -983,6 +984,28 @@ function PitchForm(props){
       if(same.length||sameContact)dupes.push({title:sg.title,who:same.length?same.join(', '):(p.artistTarget||'this contact'),date:p.dateSent,status:ps.status});
     });
   });
+  var GMAIL_ACCOUNT='masondouglasmusic@gmail.com';
+  function draftEmail(){
+    var ct=contacts.filter(function(c){return c.id===form.contactId;})[0];
+    var first=ct&&ct.name?ct.name.split(' ')[0]:'';
+    var lines=songs.filter(function(sg){return sg.title.trim();}).map(function(sg){
+      var cs=sg.songId?catalog.filter(function(c){return c.id===sg.songId;})[0]:null;
+      return sg.title.trim()+(cs&&cs.demo_url?' - '+cs.demo_url:'');
+    });
+    var body='Hi'+(first?' '+first:'')+',\n\n'+(lines.length>1?'Here are some songs':'Here\u2019s a song')+(form.artistTarget?' for '+form.artistTarget:'')+':\n\n'+lines.join('\n')+'\n\nLet me know what you think.\n\nMason Douglas';
+    var url='https://mail.google.com/mail/?view=cm&fs=1&authuser='+encodeURIComponent(GMAIL_ACCOUNT)+
+      '&to='+encodeURIComponent((ct&&ct.email)||'')+'&su='+encodeURIComponent('Song for '+(form.artistTarget||''))+'&body='+encodeURIComponent(body);
+    window.open(url,'_blank');
+  }
+  function saveNewContact(){
+    if(!newC||!newC.name.trim())return;
+    var c={id:genId(),name:newC.name.trim(),role:newC.role,company:newC.company.trim(),artistConnection:form.artistTarget||'',email:newC.email.trim(),phone:'',notes:'',lastVerified:new Date().toISOString().slice(0,10)};
+    onSaveContact(c,false).then(function(list){
+      var m=(list||[]).filter(function(x){return (c.email&&x.email&&x.email.toLowerCase()===c.email.toLowerCase())||x.name.toLowerCase()===c.name.toLowerCase();})[0];
+      if(m)set('contactId',m.id);
+      setNewC(null);
+    }).catch(function(){});
+  }
   function save(){
     var out=songs.map(function(sg){
       if(sg.songId||!sg.title.trim())return sg;
@@ -1015,10 +1038,24 @@ function PitchForm(props){
           catalog.length===0&&h('div',{style:{fontSize:11,color:'var(--text3)',marginTop:6}},'Back.Cat songs aren\u2019t available here, so titles are free text.')
         ),
         h('div',null,h('label',{className:'lbl'},'Target artist'),h('input',{className:'inp',value:form.artistTarget,onChange:function(e){set('artistTarget',e.target.value);},placeholder:'Cody Johnson, Riley Green...'})),
-        h('div',null,h('label',{className:'lbl'},'Contact used'),h('select',{className:'inp',value:form.contactId,onChange:function(e){set('contactId',e.target.value);}},
-          h('option',{value:''},'— no contact linked —'),
-          contacts.map(function(c){return h('option',{key:c.id,value:c.id},c.name+(c.role?' ('+c.role+')':'')+(c.artistConnection?' — '+c.artistConnection:''));})
-        )),
+        h('div',null,h('label',{className:'lbl'},'Contact used'),
+          h('div',{style:{display:'flex',gap:6}},
+            h('select',{className:'inp',style:{flex:1,minWidth:0},value:form.contactId,onChange:function(e){set('contactId',e.target.value);}},
+              h('option',{value:''},'— no contact linked —'),
+              contacts.map(function(c){return h('option',{key:c.id,value:c.id},c.name+(c.role?' ('+c.role+')':'')+(c.artistConnection?' — '+c.artistConnection:''));})
+            ),
+            onSaveContact&&h('button',{type:'button',className:'btn btn-acc',title:'Add a new contact','aria-label':'Add a new contact',onClick:function(){setNewC(newC?null:{name:'',email:'',role:'A&R',company:''});},style:{padding:'8px 13px',fontWeight:600}},newC?'\u00d7':'+')
+          )),
+        newC&&h('div',{className:'span2',style:{border:'0.5px solid var(--border-s)',borderRadius:12,padding:12,background:'var(--card2)'}},
+          h('div',{className:'lbl',style:{marginBottom:8}},'New contact'),
+          h('div',{className:'grid2'},
+            h('div',null,h('label',{className:'lbl'},'Name'),h('input',{className:'inp',value:newC.name,onChange:function(e){var v=e.target.value;setNewC(function(n){return Object.assign({},n,{name:v});});},placeholder:'Full name'})),
+            h('div',null,h('label',{className:'lbl'},'Email'),h('input',{className:'inp',type:'email',value:newC.email,onChange:function(e){var v=e.target.value;setNewC(function(n){return Object.assign({},n,{email:v});});},placeholder:'contact@company.com'})),
+            h('div',null,h('label',{className:'lbl'},'Role'),h('select',{className:'inp',value:newC.role,onChange:function(e){var v=e.target.value;setNewC(function(n){return Object.assign({},n,{role:v});});}},ROLES.map(function(r){return h('option',{key:r,value:r},r);}))),
+            h('div',null,h('label',{className:'lbl'},'Company'),h('input',{className:'inp',value:newC.company,onChange:function(e){var v=e.target.value;setNewC(function(n){return Object.assign({},n,{company:v});});},placeholder:'Management co., label, publisher...'}))
+          ),
+          h('div',{style:{display:'flex',justifyContent:'flex-end',marginTop:8}},h(Btn,{onClick:saveNewContact,cls:'acc',disabled:!newC.name.trim()},'Save & select contact'))
+        ),
         h('div',null,h('label',{className:'lbl'},'Date sent'),h('input',{className:'inp',type:'date',value:form.dateSent,onChange:function(e){set('dateSent',e.target.value);}})),
         h('div',{className:'span2'},h('label',{className:'lbl'},'Notes'),h('textarea',{className:'inp',value:form.notes,onChange:function(e){set('notes',e.target.value);},placeholder:'How it was submitted, feedback received...',rows:3,style:{resize:'vertical'}}))
       )
@@ -1028,6 +1065,7 @@ function PitchForm(props){
     ),
     h('div',{style:{display:'flex',justifyContent:'flex-end',gap:8,marginTop:8}},
       h('button',{onClick:onCancel,style:{background:'none',border:'none',color:'var(--text2)',cursor:'pointer',padding:'8px 14px'}},'Cancel'),
+      h(Btn,{onClick:draftEmail,cls:'sec',style:{fontSize:14,padding:'8px 16px'}},'\u2709 Draft email'),
       h(Btn,{onClick:save,cls:'acc',style:{fontSize:14,padding:'8px 20px'}},'Save pitch')
     )
   );
@@ -2182,7 +2220,7 @@ function App(){
     h(PriorityPanel,{open:priOpen,onClose:function(){setPriOpen(false);},catalog:catalog,pitches:pitches,onPitch:function(song){handlePitchSong(song,'');}}),
     h('div',{className:'main'},
       tab==='pitches'&&view==='list'&&h(PitchesView,{pitches:pitches,contacts:contacts,onNew:function(){setCurrent(null);setView('form');},onEdit:function(p){setCurrent(p);setView('form');},onDelete:handleDeletePitch,onSongStatus:handleSongStatus}),
-      tab==='pitches'&&view==='form'&&h(PitchForm,{key:(current&&current.id)||(prefill?'pf':'new'),pitch:current,contacts:contacts,pitches:pitches,catalog:catalog,prefill:prefill,onCancel:goList,onSave:handleSavePitch}),
+      tab==='pitches'&&view==='form'&&h(PitchForm,{key:(current&&current.id)||(prefill?'pf':'new'),pitch:current,contacts:contacts,pitches:pitches,catalog:catalog,prefill:prefill,onSaveContact:handleSaveContact,onCancel:goList,onSave:handleSavePitch}),
       tab==='contacts'&&view==='list'&&h(ContactsView,{contacts:contacts,pitches:pitches,onNew:function(){setCurrent(null);setView('form');},onEdit:function(c){setCurrent(c);setView('form');},onDelete:handleDeleteContact,onFinder:function(){setTab('finder');goList();}}),
       tab==='contacts'&&view==='form'&&h(ContactForm,{contact:current,onCancel:goList,onSave:function(form){handleSaveContact(form,!!current);goList();}}),
       tab==='finder'&&h(FinderView,{existingContacts:contacts,onSaveContact:handleSaveContact,onSwitchTab:function(t){setTab(t);goList();}}),
