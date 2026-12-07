@@ -992,7 +992,7 @@ function PitchForm(props){
       var cs=sg.songId?catalog.filter(function(c){return c.id===sg.songId;})[0]:null;
       return sg.title.trim()+(cs&&cs.demo_url?' - '+cs.demo_url:'');
     });
-    var body='Hi'+(first?' '+first:'')+',\n\n'+(lines.length>1?'Here are some songs':'Here\u2019s a song')+(form.artistTarget?' for '+form.artistTarget:'')+':\n\n'+lines.join('\n')+'\n\nLet me know what you think.\n\nMason Douglas';
+    var body='Hi'+(first?' '+first:'')+',\n\n'+lines.join('\n')+'\n\nMight be perfect for '+(form.artistTarget||'you')+'. Appreciate your time!\n\n~Mason Douglas';
     var url='https://mail.google.com/mail/?view=cm&fs=1&authuser='+encodeURIComponent(GMAIL_ACCOUNT)+
       '&to='+encodeURIComponent((ct&&ct.email)||'')+'&su='+encodeURIComponent('Song for '+(form.artistTarget||''))+'&body='+encodeURIComponent(body);
     window.open(url,'_blank');
