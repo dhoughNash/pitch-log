@@ -621,7 +621,8 @@ function dbToChart(db){
   return { status:db.status||'ready', songs:Array.isArray(db.songs)?db.songs:[], note:db.note||'', sources:Array.isArray(db.sources)?db.sources:[], fetchedAt:db.fetched_at };
 }
 async function fetchChartCache(){
-  var r=await sb.schema('pitch_log').from('pl_chart_cache').select('*').eq('chart_key',CHART_KEY).maybeSingle();
+  // Everyone sees the same weekly chart, which is built from the chart owner's account.
+  var r=await sb.rpc('pitch_log_get_chart',{p_key:CHART_KEY});
   if(r.error)throw r.error;
   return dbToChart(r.data);
 }
@@ -699,19 +700,61 @@ function Avatar(props){
   return h('div',{style:{width:36,height:36,borderRadius:'50%',background:'var(--acc-bg)',display:'flex',alignItems:'center',justifyContent:'center',fontSize:13,fontWeight:600,color:'var(--acc)',flexShrink:0}},initials);
 }
 
+// ── BILLING ───────────────────────────────────────────────────────────────────
+async function startTrialAndGetStatus(){
+  var r=await sb.rpc('pitch_log_start_trial');
+  if(r.error)throw r.error;
+  return r.data;
+}
+async function fetchBillStatus(){
+  var r=await sb.rpc('pitch_log_status');
+  if(r.error)throw r.error;
+  return r.data;
+}
+async function billingRedirect(fn){
+  var sr=await sb.auth.getSession();
+  var token=sr.data&&sr.data.session&&sr.data.session.access_token;
+  if(!token)throw new Error('Not signed in');
+  var r=await fetch('/.netlify/functions/'+fn,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token}});
+  var body=await r.json().catch(function(){return {};});
+  if(!r.ok||!body.url)throw new Error(body.error==='billing_not_configured'?'Billing is not set up yet.':body.error==='already_subscribed'?'You already have an active subscription.':'Could not open billing. Please try again.');
+  window.location.href=body.url;
+}
+function trialDaysLeft(bill){
+  if(!bill||!bill.trial_ends_at)return 0;
+  return Math.max(0,Math.ceil((new Date(bill.trial_ends_at).getTime()-Date.now())/86400000));
+}
+
 // ── LOGIN ─────────────────────────────────────────────────────────────────────
 function LoginScreen(){
+  var _m=useState('signin'),mode=_m[0],setMode=_m[1];
   var _e=useState(''),email=_e[0],setEmail=_e[1];
   var _p=useState(''),password=_p[0],setPassword=_p[1];
   var _l=useState(false),loading=_l[0],setLoading=_l[1];
   var _err=useState(''),error=_err[0],setError=_err[1];
-  function doLogin(){
-    if(!email||!password){setError('Enter your email and password.');return;}
-    setLoading(true);setError('');
-    sb.auth.signInWithPassword({email:email,password:password}).then(function(r){
-      if(r.error){setError(r.error.message);setLoading(false);}
-    });
+  var _n=useState(''),notice=_n[0],setNotice=_n[1];
+  function switchMode(m){setMode(m);setError('');setNotice('');}
+  function submit(){
+    setError('');setNotice('');
+    if(!email){setError('Enter your email.');return;}
+    if(mode!=='reset'&&!password){setError('Enter your password.');return;}
+    if(mode==='signup'&&password.length<8){setError('Use a password of at least 8 characters.');return;}
+    setLoading(true);
+    var op;
+    if(mode==='signin') op=sb.auth.signInWithPassword({email:email,password:password});
+    else if(mode==='signup') op=sb.auth.signUp({email:email,password:password,options:{emailRedirectTo:window.location.origin}});
+    else op=sb.auth.resetPasswordForEmail(email,{redirectTo:window.location.origin});
+    op.then(function(r){
+      setLoading(false);
+      if(r.error){setError(r.error.message);return;}
+      if(mode==='signup'){
+        if(r.data&&r.data.user&&r.data.user.identities&&r.data.user.identities.length===0) setError('That email already has an account. Try signing in.');
+        else if(!r.data.session) setNotice('Check your email and click the confirmation link, then sign in. Your 7-day free preview starts when you first sign in.');
+      } else if(mode==='reset') setNotice('If that email has an account, a reset link is on its way.');
+    }).catch(function(e){setLoading(false);setError(e.message||'Something went wrong.');});
   }
+  var titles={signin:'Sign in',signup:'Create account',reset:'Reset password'};
+  var busy={signin:'Signing in...',signup:'Creating account...',reset:'Sending...'};
   return h('div',{style:{minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center',background:'var(--bg)'}},
     h('div',{style:{width:'100%',maxWidth:380,padding:'0 20px'}},
       h('div',{className:'tile',style:{marginBottom:18}},
@@ -720,16 +763,49 @@ function LoginScreen(){
         h(Bars,{height:28})
       ),
       h('div',{className:'card',style:{padding:28}},
+        h('div',{style:{fontSize:16,fontWeight:600,marginBottom:14}},titles[mode]),
+        mode==='signup'&&h('div',{style:{fontSize:12,color:'var(--text2)',marginBottom:14}},'Try everything free for 7 days. No card needed.'),
         error&&h('div',{style:{background:'var(--err-bg)',border:'0.5px solid var(--err-bo)',borderRadius:'var(--radius)',padding:'10px 12px',fontSize:13,color:'var(--err)',marginBottom:14}},error),
+        notice&&h('div',{style:{background:'var(--acc-bg)',border:'0.5px solid var(--acc-bo)',borderRadius:'var(--radius)',padding:'10px 12px',fontSize:13,color:'var(--acc)',marginBottom:14}},notice),
         h('div',{style:{marginBottom:14}},
           h('label',{className:'lbl'},'Email'),
-          h('input',{className:'inp',type:'email',value:email,onChange:function(e){setEmail(e.target.value);},onKeyDown:function(e){if(e.key==='Enter')doLogin();},placeholder:'you@example.com',autoComplete:'email'})
+          h('input',{className:'inp',type:'email',value:email,onChange:function(e){setEmail(e.target.value);},onKeyDown:function(e){if(e.key==='Enter')submit();},placeholder:'you@example.com',autoComplete:'email',style:{width:'100%'}})
         ),
-        h('div',{style:{marginBottom:20}},
+        mode!=='reset'&&h('div',{style:{marginBottom:20}},
           h('label',{className:'lbl'},'Password'),
-          h('input',{className:'inp',type:'password',value:password,onChange:function(e){setPassword(e.target.value);},onKeyDown:function(e){if(e.key==='Enter')doLogin();},placeholder:'••••••••',autoComplete:'current-password'})
+          h('input',{className:'inp',type:'password',value:password,onChange:function(e){setPassword(e.target.value);},onKeyDown:function(e){if(e.key==='Enter')submit();},placeholder:mode==='signup'?'At least 8 characters':'\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022',autoComplete:mode==='signup'?'new-password':'current-password',style:{width:'100%'}})
         ),
-        h('button',{onClick:doLogin,disabled:loading,className:'btn btn-acc',style:{width:'100%',justifyContent:'center',padding:'10px',fontSize:14}},loading?'Signing in...':'Sign in')
+        h('button',{onClick:submit,disabled:loading,className:'btn btn-acc',style:{width:'100%',justifyContent:'center',padding:'10px',fontSize:14,marginTop:mode==='reset'?6:0}},loading?busy[mode]:titles[mode]),
+        h('div',{style:{display:'flex',justifyContent:'space-between',marginTop:16,fontSize:12}},
+          mode==='signin'
+            ?h('button',{type:'button',onClick:function(){switchMode('reset');},style:{background:'none',border:'none',color:'var(--text2)',cursor:'pointer',padding:0}},'Forgot password?')
+            :h('button',{type:'button',onClick:function(){switchMode('signin');},style:{background:'none',border:'none',color:'var(--text2)',cursor:'pointer',padding:0}},'\u2190 Back to sign in'),
+          mode!=='signup'&&h('button',{type:'button',onClick:function(){switchMode('signup');},style:{background:'none',border:'none',color:'var(--acc)',cursor:'pointer',padding:0,fontWeight:600}},'Create an account')
+        )
+      )
+    )
+  );
+}
+function RecoveryScreen(props){
+  var _p=useState(''),password=_p[0],setPassword=_p[1];
+  var _e=useState(''),error=_e[0],setError=_e[1];
+  var _l=useState(false),loading=_l[0],setLoading=_l[1];
+  function save(){
+    if(password.length<8){setError('Use a password of at least 8 characters.');return;}
+    setLoading(true);setError('');
+    sb.auth.updateUser({password:password}).then(function(r){
+      setLoading(false);
+      if(r.error){setError(r.error.message);return;}
+      props.onDone();
+    });
+  }
+  return h('div',{style:{minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center',background:'var(--bg)'}},
+    h('div',{style:{width:'100%',maxWidth:380,padding:'0 20px'}},
+      h('div',{className:'card',style:{padding:28}},
+        h('div',{style:{fontSize:16,fontWeight:600,marginBottom:14}},'Choose a new password'),
+        error&&h('div',{style:{background:'var(--err-bg)',border:'0.5px solid var(--err-bo)',borderRadius:'var(--radius)',padding:'10px 12px',fontSize:13,color:'var(--err)',marginBottom:14}},error),
+        h('input',{className:'inp',type:'password',value:password,onChange:function(e){setPassword(e.target.value);},onKeyDown:function(e){if(e.key==='Enter')save();},placeholder:'At least 8 characters',autoComplete:'new-password',style:{width:'100%',marginBottom:16}}),
+        h('button',{onClick:save,disabled:loading,className:'btn btn-acc',style:{width:'100%',justifyContent:'center',padding:'10px',fontSize:14}},loading?'Saving...':'Save password')
       )
     )
   );
@@ -1658,7 +1734,7 @@ function ChartsView(props){
         h('h1',{style:{fontSize:20,fontWeight:600,margin:0}},'Charts'),
         h('p',{style:{fontSize:13,color:'var(--text2)',margin:'3px 0 0'}},'Top 20 from your country chart playlist, with album-cycle and song details')
       ),
-      h(Btn,{onClick:onRefresh,disabled:busy,cls:'acc'},busy?'Refreshing…':'↻ Refresh')
+      onRefresh&&h(Btn,{onClick:onRefresh,disabled:busy,cls:'acc'},busy?'Refreshing…':'↻ Refresh')
     ),
     h('p',{style:{fontSize:12,color:'var(--text3)',margin:'0 0 14px'}},
       (chart&&chart.note?chart.note:'No chart loaded yet.')+(fetched?' · Updated '+fetched.toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'')
@@ -1666,7 +1742,7 @@ function ChartsView(props){
     chart&&chart.status==='error'&&h('div',{style:{background:'var(--err-bg)',border:'0.5px solid var(--err-bo)',color:'var(--err)',borderRadius:'var(--radius)',padding:'10px 14px',fontSize:13,marginBottom:14}},chart.note||'Chart refresh failed.'),
     loading&&h('div',{style:{background:'var(--acc-bg)',border:'0.5px solid var(--acc-bo)',color:'var(--acc)',borderRadius:'var(--radius)',padding:'10px 14px',fontSize:13,marginBottom:14}},
       songs.length?'Filling in album cycle, BPM and key — this takes a minute or two. You can keep using the app.':'Loading the chart — this takes a minute or two. You can keep using the app.'),
-    !songs.length&&!loading&&(!chart||chart.status!=='error')&&h('div',{className:'empty'},'No chart yet. Tap Refresh to load the current top 20.'),
+    !songs.length&&!loading&&(!chart||chart.status!=='error')&&h('div',{className:'empty'},(onRefresh?'No chart yet. Tap Refresh to load the current top 20.':'The weekly chart is being prepared. Check back soon.')),
     songs.length>0&&h('div',{className:'filter-row',style:{marginBottom:12,alignItems:'center'}},
       h('span',{style:{fontSize:12,color:'var(--text3)',marginRight:2}},'Sort by'),
       [['rank','Chart position'],['artist','Artist'],['title','Title'],['bpm','BPM'],['key','Key'],['cycle','% of album cycle'],['need','Best to pitch now']].map(function(o){
@@ -2019,6 +2095,8 @@ function App(){
   var _cat=useState([]),catalog=_cat[0],setCatalog=_cat[1];
   var _pf=useState(null),prefill=_pf[0],setPrefill=_pf[1];
   var _pr=useState(false),priOpen=_pr[0],setPriOpen=_pr[1];
+  var _bl=useState(null),bill=_bl[0],setBill=_bl[1];
+  var _rc=useState(false),recovery=_rc[0],setRecovery=_rc[1];
 
   useEffect(function(){
     if(!menuOpen)return;
@@ -2034,7 +2112,8 @@ function App(){
       if(r.data&&r.data.session&&r.data.session.user){setUser(r.data.session.user);setAuthState('authenticated');}
       else setAuthState('unauthenticated');
     });
-    var sub=sb.auth.onAuthStateChange(function(_,session){
+    var sub=sb.auth.onAuthStateChange(function(evt,session){
+      if(evt==='PASSWORD_RECOVERY')setRecovery(true);
       if(session&&session.user){setUser(session.user);setAuthState('authenticated');}
       else{setUser(null);setAuthState('unauthenticated');setPitches([]);setContacts([]);}
     });
@@ -2044,7 +2123,7 @@ function App(){
   useEffect(function(){
     if(authState!=='authenticated'||!user)return;
     setDataLoading(true);
-    Promise.all([fetchPitches(),fetchContacts(),fetchArtistSheets(),fetchWritingStats()]).then(function(results){
+    startTrialAndGetStatus().then(function(b){setBill(b);return Promise.all([fetchPitches(),fetchContacts(),fetchArtistSheets(),fetchWritingStats()]);}).then(function(results){
       setPitches(results[0]);setContacts(results[1]);setSheetRows(results[2]);setWritingStats(results[3]);
     }).catch(function(err){setAppError(err.message);}).finally(function(){setDataLoading(false);});
     fetchCatalog().then(setCatalog).catch(function(){setCatalog([]);});
@@ -2060,9 +2139,20 @@ function App(){
       var fetchedMs=c&&c.fetchedAt?new Date(c.fetchedAt).getTime():0;
       var running=c&&c.status==='partial'&&(Date.now()-fetchedMs)<10*60000;
       if(running) pollChart(c.fetchedAt,0);
-      else if(!c||c.status==='error'||fetchedMs<lastChartRefreshPoint()) startChartRefresh(c);
+      else if(bill&&bill.chart_owner&&(!c||c.status==='error'||fetchedMs<lastChartRefreshPoint())) startChartRefresh(c);
     }).catch(function(){});
     return function(){cancelled=true;chartPollId++;};
+  },[authState,user&&user.id,bill&&bill.chart_owner]);
+
+  function subscribe(){billingRedirect('create-checkout').catch(function(e){setAppError(e.message);});}
+  function manageBilling(){setMenuOpen(false);billingRedirect('billing-portal').catch(function(e){setAppError(e.message);});}
+  useEffect(function(){
+    if(authState!=='authenticated'||!user)return;
+    if(/billing=success/.test(window.location.search)){
+      var tries=0;
+      (function poll(){fetchBillStatus().then(function(b){setBill(b);if(!(b&&b.status==='active')&&++tries<8)setTimeout(poll,2500);}).catch(function(){});})();
+      window.history.replaceState({},'',window.location.pathname);
+    }
   },[authState,user&&user.id]);
 
   function goList(){setView('list');setCurrent(null);setPrefill(null);}
@@ -2095,21 +2185,30 @@ function App(){
     }).then(function(){pollChart(prev,0);}).catch(function(err){setChartBusy(false);setAppError(err.message);});
   }
 
+  function subRequired(){
+    if(bill&&!bill.entitled){setAppError('Your free preview has ended. Subscribe to add or change pitches \u2014 your data is safe and still viewable.');return true;}
+    return false;
+  }
   function handleSavePitch(form){
+    if(subRequired())return;
     var op=current?updatePitch(Object.assign({},current,form),user.id):insertPitch(form,user.id);
     op.then(function(){return fetchPitches();}).then(function(updated){setPitches(updated);goList();}).catch(function(err){setAppError(err.message);});
   }
   function handleDeletePitch(id){
+    if(subRequired())return;
     removePitch(id).then(function(){setPitches(function(p){return p.filter(function(x){return x.id!==id;});});}).catch(function(err){setAppError(err.message);});
   }
   function handleSongStatus(p,index,status){
+    if(subRequired())return;
     patchSongStatus(p,index,status,user.id).then(function(songs){setPitches(function(list){return list.map(function(x){return x.id===p.id?Object.assign({},x,{songs:songs,status:rollupStatus(songs)}):x;});});}).catch(function(err){setAppError(err.message);});
   }
   function handleSaveContact(contact,isUpdate){
+    if(subRequired())return Promise.reject(new Error('Subscription required'));
     var op=isUpdate?updateContact(contact,user.id):insertContact(contact,user.id);
     return op.then(function(){return fetchContacts();}).then(function(updated){setContacts(updated);return updated;}).catch(function(err){setAppError(err.message);throw err;});
   }
   function handleDeleteContact(id){
+    if(subRequired())return;
     removeContact(id).then(function(){setContacts(function(c){return c.filter(function(x){return x.id!==id;});});}).catch(function(err){setAppError(err.message);});
   }
   function handleSheetImported(){
@@ -2159,6 +2258,7 @@ function App(){
   if(authState==='loading'||dataLoading){
     return h('div',{style:{minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center',color:'var(--text3)',fontSize:14}},dataLoading?'Loading pitch data...':'Loading...');
   }
+  if(recovery&&authState==='authenticated') return h(RecoveryScreen,{onDone:function(){setRecovery(false);}});
   if(authState==='unauthenticated') return h(LoginScreen,null);
 
   function svg(children,size){return h('svg',{width:size||16,height:size||16,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:2,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':'true'},children);}
@@ -2211,11 +2311,18 @@ function App(){
           ),
           h('div',{className:'acct-sep'}),
           h('button',{type:'button',role:'menuitem',className:'acct-item',onClick:function(){go('help');}},icoHelp(16),'Help & guide'),
+          bill&&bill.status!=='comp'&&h('button',{type:'button',role:'menuitem',className:'acct-item',onClick:function(){if(bill.has_customer)manageBilling();else{setMenuOpen(false);subscribe();}}},bill.has_customer?'Manage subscription':'Subscribe'),
           h('div',{className:'acct-sep'}),
           h('button',{type:'button',role:'menuitem',className:'acct-item danger',onClick:function(){setMenuOpen(false);sb.auth.signOut();}},icoOut,'Sign out')
         )
       )
     ),
+    bill&&bill.status==='trialing'&&bill.entitled&&h('div',{style:{background:'var(--acc-bg)',borderBottom:'0.5px solid var(--acc-bo)',padding:'8px 20px',fontSize:13,color:'var(--acc)',display:'flex',gap:12,alignItems:'center',justifyContent:'center',flexWrap:'wrap'}},
+      h('span',null,'Free preview: '+trialDaysLeft(bill)+' day'+(trialDaysLeft(bill)!==1?'s':'')+' left \u00b7 '+Math.max(0,bill.ai_limit-bill.ai_used)+' of '+bill.ai_limit+' AI lookups left'),
+      h('button',{type:'button',className:'btn btn-acc',style:{fontSize:12,padding:'4px 12px'},onClick:subscribe},'Subscribe')),
+    bill&&!bill.entitled&&h('div',{style:{background:'var(--err-bg)',borderBottom:'0.5px solid var(--err-bo)',padding:'10px 20px',fontSize:13,color:'var(--err)',display:'flex',gap:12,alignItems:'center',justifyContent:'center',flexWrap:'wrap'}},
+      h('span',null,(bill.status==='trialing'?'Your 7-day free preview has ended. ':'Your subscription is not active. ')+'Your data is safe and viewable, but adding or changing pitches is paused.'),
+      h('button',{type:'button',className:'btn btn-acc',style:{fontSize:12,padding:'4px 12px'},onClick:function(){if(bill.has_customer)manageBilling();else subscribe();}},bill.has_customer?'Manage billing':'Subscribe')),
     catalog.some(function(c){return c.starred;})&&!priOpen&&h('button',{type:'button',className:'pri-tab',onClick:function(){setPriOpen(true);},title:'Open your starred Back.Cat songs'},'\u2605 PRIORITY'),
     h(PriorityPanel,{open:priOpen,onClose:function(){setPriOpen(false);},catalog:catalog,pitches:pitches,onPitch:function(song){handlePitchSong(song,'');}}),
     h('div',{className:'main'},
@@ -2226,7 +2333,7 @@ function App(){
       tab==='finder'&&h(FinderView,{existingContacts:contacts,onSaveContact:handleSaveContact,onSwitchTab:function(t){setTab(t);goList();}}),
       tab==='import'&&h(ImportView,{userId:user.id,onSaved:handleSheetImported}),
       tab==='looking'&&h(LookingView,{sheetRows:sheetRows,onArchive:handleArchiveSheetRow,onDelete:handleDeleteSheetRow,onSwitchToImport:function(){setTab('import');goList();},writingStats:writingStats,onResearchWriting:handleResearchWriting,researching:researching,contacts:contacts,onSaveContact:handleSaveContact,onPitchSong:catalog.length?handlePitchSong:null}),
-      tab==='charts'&&h(ChartsView,{chart:chart,busy:chartBusy,sheetRows:sheetRows,onRefresh:function(){startChartRefresh(chart);}}),
+      tab==='charts'&&h(ChartsView,{chart:chart,busy:chartBusy,sheetRows:sheetRows,onRefresh:(bill&&bill.chart_owner)?function(){startChartRefresh(chart);}:null}),
       tab==='help'&&h(HelpView,{onGo:function(t){setTab(t);goList();window.scrollTo(0,0);}})
     )
   );
