@@ -136,6 +136,12 @@
     .pt-srow { display: grid; grid-template-columns: minmax(0,1fr) 78px; align-items: center; gap: 8px; }
     .pt-srow + .pt-srow { margin-top: 5px; }
     .pt-ssel { font-size: 11px; font-weight: 600; padding: 3px 7px; border-radius: 999px; cursor: pointer; width: 78px; }
+    .pri-tab { position: fixed; left: 0; top: 50%; transform: translateY(-50%); z-index: 40; background: var(--acc); color: #fff; border: none; border-radius: 0 10px 10px 0; padding: 12px 8px; cursor: pointer; font-weight: 600; font-size: 12px; writing-mode: vertical-rl; letter-spacing: 1px; box-shadow: 2px 2px 12px rgba(0,0,0,.3); }
+    .pri-back { position: fixed; inset: 0; z-index: 44; background: rgba(0,0,0,.35); }
+    .pri-panel { position: fixed; left: 0; top: 0; bottom: 0; width: 340px; max-width: 92vw; z-index: 45; background: var(--card); border-right: 1px solid var(--border-s); box-shadow: 8px 0 30px rgba(0,0,0,.35); transform: translateX(-102%); transition: transform .22s ease; display: flex; flex-direction: column; }
+    .pri-panel.open { transform: translateX(0); }
+    .pri-body { overflow-y: auto; padding: 0 14px 16px; flex: 1; }
+    .pri-row { padding: 10px 0; border-bottom: 0.5px solid var(--border); }
     .pk-wrap { position: relative; flex: 1; min-width: 0; }
     .pk-list { position: absolute; z-index: 20; left: 0; right: 0; top: 100%; margin-top: 3px; max-height: 260px; overflow-y: auto; background: var(--card); border: 1px solid var(--border-s); border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,.35); }
     .pk-item { padding: 8px 11px; cursor: pointer; display: flex; justify-content: space-between; gap: 10px; align-items: baseline; font-size: 13px; }
@@ -475,7 +481,7 @@ async function patchSongStatus(p,index,status,userId){
 }
 // Back.Cat catalog (read-only from here). Needs the 'catalog' app access; if missing this just returns an empty list.
 async function fetchCatalog(){
-  var r=await sb.schema('song_like_this').from('songs').select('id,title,status,bpm,song_key,vocal_gender,tempo_feel,sub_genres,topics,moods').order('title',{ascending:true}).limit(2000);
+  var r=await sb.schema('song_like_this').from('songs').select('id,title,status,starred,bpm,song_key,vocal_gender,tempo_feel,sub_genres,topics,moods').order('title',{ascending:true}).limit(2000);
   if(r.error)throw r.error;
   return r.data||[];
 }
@@ -1890,6 +1896,72 @@ function HelpView(props){
 }
 
 // ── ROOT APP ──────────────────────────────────────────────────────────────────
+function PriorityPanel(props){
+  var open=props.open,onClose=props.onClose,catalog=props.catalog,pitches=props.pitches,onPitch=props.onPitch;
+  var _q=useState(''),q=_q[0],setQ=_q[1];
+  var _g=useState('all'),gender=_g[0],setGender=_g[1];
+  var _t=useState('all'),tempo=_t[0],setTempo=_t[1];
+  var _s=useState('title'),sortKey=_s[0],setSortKey=_s[1];
+  var hist=songHistory(pitches);
+  var starred=catalog.filter(function(c){return c.starred;});
+  var genders=Array.from(new Set(starred.map(function(c){return c.vocal_gender;}).filter(Boolean)));
+  var tempos=Array.from(new Set(starred.map(function(c){return c.tempo_feel;}).filter(Boolean)));
+  var terms=normTitle(q).split(' ').filter(Boolean);
+  var list=starred.filter(function(c){
+    if(gender!=='all'&&c.vocal_gender!==gender)return false;
+    if(tempo!=='all'&&c.tempo_feel!==tempo)return false;
+    var hay=normTitle([c.title,c.vocal_gender,c.tempo_feel,c.song_key,(c.topics||[]).join(' '),(c.sub_genres||[]).join(' ')].join(' '));
+    return terms.every(function(t){return hay.indexOf(t)>=0;});
+  });
+  var tempoRank=function(t){var i=['Up-tempo','Mid-tempo','Down-tempo'].indexOf(t);return i<0?(t?3:9):i;};
+  function pitchCount(c){var n=0;pitches.forEach(function(p){if((p.songs||[]).some(function(x){return x.songId===c.id||normTitle(x.title)===normTitle(c.title);}))n++;});return n;}
+  list=list.slice().sort(function(a,b){
+    if(sortKey==='gender'){var x=a.vocal_gender||'\uffff',y=b.vocal_gender||'\uffff';return x<y?-1:x>y?1:a.title.localeCompare(b.title);}
+    if(sortKey==='tempo'){return tempoRank(a.tempo_feel)-tempoRank(b.tempo_feel)||a.title.localeCompare(b.title);}
+    if(sortKey==='pitched'){return pitchCount(a)-pitchCount(b)||a.title.localeCompare(b.title);}
+    return a.title.localeCompare(b.title);
+  });
+  function chips(opts,val,set){
+    return h('div',{style:{display:'flex',gap:5,flexWrap:'wrap'}},['all'].concat(opts).map(function(o){
+      return h('button',{key:o,type:'button',className:'btn btn-'+(val===o?'acc':'sec'),style:{fontSize:11,padding:'3px 9px'},onClick:function(){set(o);}},o==='all'?'All':o);}));
+  }
+  return h('div',null,
+    open&&h('div',{className:'pri-back',onClick:onClose}),
+    h('div',{className:'pri-panel'+(open?' open':''),'aria-hidden':!open},
+      h('div',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',padding:'16px 14px 10px'}},
+        h('div',null,h('div',{style:{fontSize:16,fontWeight:600}},'\u2605 Priority songs'),
+          h('div',{className:'pt-sub'},starred.length+' starred in Back.Cat')),
+        h('button',{type:'button',onClick:onClose,'aria-label':'Close',style:{background:'none',border:'none',color:'var(--text2)',fontSize:20,cursor:'pointer'}},'\u00d7')),
+      h('div',{style:{padding:'0 14px 10px'}},
+        h('input',{className:'inp',type:'search',value:q,onChange:function(e){setQ(e.target.value);},placeholder:'Search priority songs...',style:{width:'100%',marginBottom:10}}),
+        h('div',{className:'lbl'},'Vocal'),chips(genders,gender,setGender),
+        h('div',{className:'lbl',style:{marginTop:8}},'Tempo'),chips(tempos,tempo,setTempo),
+        h('div',{style:{display:'flex',alignItems:'center',gap:8,marginTop:10}},
+          h('span',{className:'pt-sub'},'Sort'),
+          h('select',{className:'inp',value:sortKey,onChange:function(e){setSortKey(e.target.value);},style:{flex:1}},
+            [['title','Title'],['gender','Vocal gender'],['tempo','Tempo (up \u2192 down)'],['pitched','Least pitched first']].map(function(o){return h('option',{key:o[0],value:o[0]},o[1]);})))
+      ),
+      h('div',{className:'pri-body'},
+        catalog.length===0&&h('div',{className:'pt-sub',style:{padding:'12px 0'}},'Back.Cat songs aren\u2019t available.'),
+        catalog.length>0&&starred.length===0&&h('div',{className:'pt-sub',style:{padding:'12px 0'}},'No starred songs in Back.Cat yet.'),
+        starred.length>0&&list.length===0&&h('div',{className:'pt-sub',style:{padding:'12px 0'}},'No songs match.'),
+        list.map(function(c){
+          var n=pitchCount(c);var note=histNote(hist,{songId:c.id,title:c.title});
+          var meta=[c.vocal_gender,c.tempo_feel,c.bpm?c.bpm+' BPM':'',c.song_key].filter(Boolean).join(' \u00b7 ');
+          return h('div',{key:c.id,className:'pri-row'},
+            h('div',{style:{display:'flex',alignItems:'center',gap:8}},
+              h('div',{style:{flex:1,minWidth:0}},
+                h('div',{style:{fontWeight:600,fontSize:14}},c.title),
+                h('div',{className:'pt-sub'},meta||'No tags yet'),
+                h('div',{className:'pt-sub'},(n?('Pitched in '+n+' pitch'+(n!==1?'es':'')):'Not pitched yet')+(note?' \u00b7 '+note:''))),
+              h('button',{type:'button',className:'btn btn-acc',style:{fontSize:11,padding:'4px 11px'},onClick:function(){onPitch({songId:c.id,title:c.title,status:'sent'});}},'Pitch'))
+          );
+        })
+      )
+    )
+  );
+}
+
 function App(){
   var _a=useState('loading'),authState=_a[0],setAuthState=_a[1];
   var _u=useState(null),user=_u[0],setUser=_u[1];
@@ -1908,6 +1980,7 @@ function App(){
   var _cb=useState(false),chartBusy=_cb[0],setChartBusy=_cb[1];
   var _cat=useState([]),catalog=_cat[0],setCatalog=_cat[1];
   var _pf=useState(null),prefill=_pf[0],setPrefill=_pf[1];
+  var _pr=useState(false),priOpen=_pr[0],setPriOpen=_pr[1];
 
   useEffect(function(){
     if(!menuOpen)return;
@@ -1955,7 +2028,7 @@ function App(){
   },[authState,user&&user.id]);
 
   function goList(){setView('list');setCurrent(null);setPrefill(null);}
-  function handlePitchSong(song,artist){setCurrent(null);setPrefill({songs:[song],artistTarget:artist||''});setTab('pitches');setView('form');window.scrollTo(0,0);}
+  function handlePitchSong(song,artist){setCurrent(null);setPrefill({songs:[song],artistTarget:artist||''});setTab('pitches');setView('form');setPriOpen(false);window.scrollTo(0,0);}
 
   function pollChart(prevFetched,attempt){
     var myId=++chartPollId;
@@ -2105,6 +2178,8 @@ function App(){
         )
       )
     ),
+    catalog.some(function(c){return c.starred;})&&!priOpen&&h('button',{type:'button',className:'pri-tab',onClick:function(){setPriOpen(true);},title:'Open your starred Back.Cat songs'},'\u2605 PRIORITY'),
+    h(PriorityPanel,{open:priOpen,onClose:function(){setPriOpen(false);},catalog:catalog,pitches:pitches,onPitch:function(song){handlePitchSong(song,'');}}),
     h('div',{className:'main'},
       tab==='pitches'&&view==='list'&&h(PitchesView,{pitches:pitches,contacts:contacts,onNew:function(){setCurrent(null);setView('form');},onEdit:function(p){setCurrent(p);setView('form');},onDelete:handleDeletePitch,onSongStatus:handleSongStatus}),
       tab==='pitches'&&view==='form'&&h(PitchForm,{key:(current&&current.id)||(prefill?'pf':'new'),pitch:current,contacts:contacts,pitches:pitches,catalog:catalog,prefill:prefill,onCancel:goList,onSave:handleSavePitch}),
