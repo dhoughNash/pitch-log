@@ -720,12 +720,55 @@ async function billingRedirect(fn){
   if(!r.ok||!body.url)throw new Error(body.error==='billing_not_configured'?'Billing is not set up yet.':body.error==='already_subscribed'?'You already have an active subscription.':'Could not open billing. Please try again.');
   window.location.href=body.url;
 }
+function downloadJson(name,obj){
+  var blob=new Blob([JSON.stringify(obj,null,2)],{type:'application/json'});
+  var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;
+  document.body.appendChild(a);a.click();document.body.removeChild(a);
+  setTimeout(function(){URL.revokeObjectURL(a.href);},2000);
+}
+async function exportMyData(){
+  var r=await sb.rpc('pitch_log_export_my_data');
+  if(r.error)throw r.error;
+  downloadJson('pitch-log-export-'+new Date().toISOString().slice(0,10)+'.json',r.data);
+}
+async function deleteMyData(){
+  var sr=await sb.auth.getSession();
+  var token=sr.data&&sr.data.session&&sr.data.session.access_token;
+  if(!token)throw new Error('Not signed in');
+  var r=await fetch('/.netlify/functions/delete-account',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token}});
+  var body=await r.json().catch(function(){return {};});
+  if(!r.ok)throw new Error(body.detail||'Could not delete your data. Please try again.');
+}
 function trialDaysLeft(bill){
   if(!bill||!bill.trial_ends_at)return 0;
   return Math.max(0,Math.ceil((new Date(bill.trial_ends_at).getTime()-Date.now())/86400000));
 }
 
 // ── LOGIN ─────────────────────────────────────────────────────────────────────
+// Terms version stored on each new account (bump when terms.html changes).
+var TERMS_VERSION='2026-12-06';
+// Cloudflare Turnstile site key. Leave empty until bot protection is turned on in Supabase (Authentication > Attack Protection).
+var TURNSTILE_SITE_KEY='';
+function authRedirect(){ return window.location.origin+window.location.pathname; }
+function Captcha(props){
+  var ref=React.useRef(null);
+  useEffect(function(){
+    if(!TURNSTILE_SITE_KEY) return;
+    var id=null,dead=false;
+    function mount(){
+      if(dead||!window.turnstile||!ref.current) return;
+      id=window.turnstile.render(ref.current,{sitekey:TURNSTILE_SITE_KEY,callback:function(t){props.onToken(t);},'expired-callback':function(){props.onToken('');}});
+    }
+    if(window.turnstile) mount();
+    else{
+      var s=document.createElement('script');
+      s.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      s.async=true;s.onload=mount;document.head.appendChild(s);
+    }
+    return function(){dead=true;try{if(window.turnstile&&id!==null)window.turnstile.remove(id);}catch(e){}};
+  },[props.resetKey,props.mode]);
+  return TURNSTILE_SITE_KEY?h('div',{ref:ref,style:{margin:'0 0 14px'}}):null;
+}
 function LoginScreen(){
   var _m=useState('signin'),mode=_m[0],setMode=_m[1];
   var _e=useState(''),email=_e[0],setEmail=_e[1];
@@ -733,55 +776,97 @@ function LoginScreen(){
   var _l=useState(false),loading=_l[0],setLoading=_l[1];
   var _err=useState(''),error=_err[0],setError=_err[1];
   var _n=useState(''),notice=_n[0],setNotice=_n[1];
-  function switchMode(m){setMode(m);setError('');setNotice('');}
+  var _t=useState(false),agreed=_t[0],setAgreed=_t[1];
+  var _sent=useState(false),sent=_sent[0],setSent=_sent[1];
+  var _cd=useState(0),cooldown=_cd[0],setCooldown=_cd[1];
+  var _ct=useState(''),capToken=_ct[0],setCapToken=_ct[1];
+  var _ck=useState(0),capKey=_ck[0],setCapKey=_ck[1];
+  useEffect(function(){
+    if(cooldown<=0) return;
+    var t=setTimeout(function(){setCooldown(cooldown-1);},1000);
+    return function(){clearTimeout(t);};
+  },[cooldown]);
+  function switchMode(m){setMode(m);setError('');setNotice('');setSent(false);setCapToken('');setCapKey(capKey+1);}
+  function capOpts(o){ if(TURNSTILE_SITE_KEY) o.captchaToken=capToken; return o; }
   function submit(){
     setError('');setNotice('');
     if(!email){setError('Enter your email.');return;}
     if(mode!=='reset'&&!password){setError('Enter your password.');return;}
     if(mode==='signup'&&password.length<8){setError('Use a password of at least 8 characters.');return;}
+    if(mode==='signup'&&!agreed){setError('Please accept the Terms and Privacy Policy to create an account.');return;}
+    if(TURNSTILE_SITE_KEY&&!capToken){setError('Please complete the check below.');return;}
     setLoading(true);
     var op;
-    if(mode==='signin') op=sb.auth.signInWithPassword({email:email,password:password});
-    else if(mode==='signup') op=sb.auth.signUp({email:email,password:password,options:{emailRedirectTo:window.location.origin}});
-    else op=sb.auth.resetPasswordForEmail(email,{redirectTo:window.location.origin});
+    if(mode==='signin') op=sb.auth.signInWithPassword({email:email,password:password,options:capOpts({})});
+    else if(mode==='signup') op=sb.auth.signUp({email:email,password:password,options:capOpts({emailRedirectTo:authRedirect(),data:{terms_accepted_at:new Date().toISOString(),terms_version:TERMS_VERSION}})});
+    else op=sb.auth.resetPasswordForEmail(email,capOpts({redirectTo:authRedirect()}));
     op.then(function(r){
-      setLoading(false);
+      setLoading(false);setCapToken('');setCapKey(capKey+1);
       if(r.error){setError(r.error.message);return;}
       if(mode==='signup'){
-        if(r.data&&r.data.user&&r.data.user.identities&&r.data.user.identities.length===0) setError('That email already has an account. Try signing in.');
-        else if(!r.data.session) setNotice('Check your email and click the confirmation link, then sign in. Your 7-day free preview starts when you first sign in.');
+        if(r.data&&r.data.user&&r.data.user.identities&&r.data.user.identities.length===0){setMode('signin');setError('That email already has an account. Sign in below.');}
+        else if(!r.data.session){setSent(true);setCooldown(30);}
       } else if(mode==='reset') setNotice('If that email has an account, a reset link is on its way.');
     }).catch(function(e){setLoading(false);setError(e.message||'Something went wrong.');});
   }
+  function resend(){
+    if(cooldown>0) return;
+    setError('');setCooldown(30);
+    sb.auth.resend({type:'signup',email:email,options:{emailRedirectTo:authRedirect()}}).then(function(r){
+      if(r.error)setError(r.error.message);else setNotice('Sent again.');
+    });
+  }
   var titles={signin:'Sign in',signup:'Create account',reset:'Reset password'};
   var busy={signin:'Signing in...',signup:'Creating account...',reset:'Sending...'};
+  var linkBtn={background:'none',border:'none',cursor:'pointer',padding:0};
+  var box=function(kind,txt){return h('div',{style:{background:'var(--'+kind+'-bg)',border:'0.5px solid var(--'+kind+'-bo)',borderRadius:'var(--radius)',padding:'10px 12px',fontSize:13,color:'var(--'+kind+')',marginBottom:14}},txt);};
+  var tile=h('div',{className:'tile',style:{marginBottom:18}},
+    h('div',{className:'tile-title'},'Pitch Log'),
+    h('div',{className:'tile-sub'},'Pitch & contact tracking'),
+    h(Bars,{height:28})
+  );
+  if(sent){
+    return h('div',{style:{minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center',background:'var(--bg)'}},
+      h('div',{style:{width:'100%',maxWidth:380,padding:'0 20px'}},tile,
+        h('div',{className:'card',style:{padding:28}},
+          h('div',{style:{fontSize:16,fontWeight:600,marginBottom:10}},'Check your inbox'),
+          h('div',{style:{fontSize:13,color:'var(--text2)',marginBottom:14,lineHeight:1.5}},'We sent a confirmation link to ',h('strong',null,email),'. Click it to finish, then sign in. If you don’t see it, check your spam folder. Your 7-day free preview starts when you first sign in.'),
+          error&&box('err',error),
+          notice&&box('acc',notice),
+          h('button',{onClick:resend,disabled:cooldown>0,className:'btn',style:{width:'100%',justifyContent:'center',padding:'10px',fontSize:14,marginBottom:12}},cooldown>0?'Resend email ('+cooldown+'s)':'Resend email'),
+          h('button',{type:'button',onClick:function(){switchMode('signin');},style:Object.assign({},linkBtn,{color:'var(--text2)',fontSize:12})},'← Back to sign in')
+        )
+      )
+    );
+  }
   return h('div',{style:{minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center',background:'var(--bg)'}},
-    h('div',{style:{width:'100%',maxWidth:380,padding:'0 20px'}},
-      h('div',{className:'tile',style:{marginBottom:18}},
-        h('div',{className:'tile-title'},'Pitch Log'),
-        h('div',{className:'tile-sub'},'Pitch & contact tracking'),
-        h(Bars,{height:28})
-      ),
+    h('div',{style:{width:'100%',maxWidth:380,padding:'0 20px'}},tile,
       h('div',{className:'card',style:{padding:28}},
         h('div',{style:{fontSize:16,fontWeight:600,marginBottom:14}},titles[mode]),
         mode==='signup'&&h('div',{style:{fontSize:12,color:'var(--text2)',marginBottom:14}},'Try everything free for 7 days. No card needed.'),
-        error&&h('div',{style:{background:'var(--err-bg)',border:'0.5px solid var(--err-bo)',borderRadius:'var(--radius)',padding:'10px 12px',fontSize:13,color:'var(--err)',marginBottom:14}},error),
-        notice&&h('div',{style:{background:'var(--acc-bg)',border:'0.5px solid var(--acc-bo)',borderRadius:'var(--radius)',padding:'10px 12px',fontSize:13,color:'var(--acc)',marginBottom:14}},notice),
+        error&&box('err',error),
+        notice&&box('acc',notice),
         h('div',{style:{marginBottom:14}},
           h('label',{className:'lbl'},'Email'),
           h('input',{className:'inp',type:'email',value:email,onChange:function(e){setEmail(e.target.value);},onKeyDown:function(e){if(e.key==='Enter')submit();},placeholder:'you@example.com',autoComplete:'email',style:{width:'100%'}})
         ),
-        mode!=='reset'&&h('div',{style:{marginBottom:20}},
+        mode!=='reset'&&h('div',{style:{marginBottom:mode==='signup'?14:20}},
           h('label',{className:'lbl'},'Password'),
-          h('input',{className:'inp',type:'password',value:password,onChange:function(e){setPassword(e.target.value);},onKeyDown:function(e){if(e.key==='Enter')submit();},placeholder:mode==='signup'?'At least 8 characters':'\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022',autoComplete:mode==='signup'?'new-password':'current-password',style:{width:'100%'}})
+          h('input',{className:'inp',type:'password',value:password,onChange:function(e){setPassword(e.target.value);},onKeyDown:function(e){if(e.key==='Enter')submit();},placeholder:mode==='signup'?'At least 8 characters':'••••••••',autoComplete:mode==='signup'?'new-password':'current-password',style:{width:'100%'}})
         ),
+        mode==='signup'&&h('label',{style:{display:'flex',gap:8,alignItems:'flex-start',fontSize:12,color:'var(--text2)',marginBottom:16,lineHeight:1.4,cursor:'pointer'}},
+          h('input',{type:'checkbox',checked:agreed,onChange:function(e){setAgreed(e.target.checked);},style:{marginTop:2}}),
+          h('span',null,'I agree to the ',h('a',{href:'terms.html',target:'_blank',rel:'noopener',style:{color:'var(--acc)'}},'Terms'),' and ',h('a',{href:'privacy.html',target:'_blank',rel:'noopener',style:{color:'var(--acc)'}},'Privacy Policy'),'.')
+        ),
+        h(Captcha,{onToken:setCapToken,resetKey:capKey,mode:mode}),
         h('button',{onClick:submit,disabled:loading,className:'btn btn-acc',style:{width:'100%',justifyContent:'center',padding:'10px',fontSize:14,marginTop:mode==='reset'?6:0}},loading?busy[mode]:titles[mode]),
         h('div',{style:{display:'flex',justifyContent:'space-between',marginTop:16,fontSize:12}},
           mode==='signin'
-            ?h('button',{type:'button',onClick:function(){switchMode('reset');},style:{background:'none',border:'none',color:'var(--text2)',cursor:'pointer',padding:0}},'Forgot password?')
-            :h('button',{type:'button',onClick:function(){switchMode('signin');},style:{background:'none',border:'none',color:'var(--text2)',cursor:'pointer',padding:0}},'\u2190 Back to sign in'),
-          mode!=='signup'&&h('button',{type:'button',onClick:function(){switchMode('signup');},style:{background:'none',border:'none',color:'var(--acc)',cursor:'pointer',padding:0,fontWeight:600}},'Create an account')
-        )
+            ?h('button',{type:'button',onClick:function(){switchMode('reset');},style:Object.assign({},linkBtn,{color:'var(--text2)'})},'Forgot password?')
+            :h('button',{type:'button',onClick:function(){switchMode('signin');},style:Object.assign({},linkBtn,{color:'var(--text2)'})},'← Back to sign in'),
+          mode!=='signup'&&h('button',{type:'button',onClick:function(){switchMode('signup');},style:Object.assign({},linkBtn,{color:'var(--acc)',fontWeight:600})},'Create an account')
+        ),
+        h('div',{style:{marginTop:14,fontSize:11,color:'var(--text3)',textAlign:'center'}},h('a',{href:'terms.html',target:'_blank',rel:'noopener',style:{color:'inherit'}},'Terms'),' · ',h('a',{href:'privacy.html',target:'_blank',rel:'noopener',style:{color:'inherit'}},'Privacy'))
       )
     )
   );
@@ -2145,6 +2230,13 @@ function App(){
   },[authState,user&&user.id,bill&&bill.chart_owner]);
 
   function subscribe(){billingRedirect('create-checkout').catch(function(e){setAppError(e.message);});}
+  function doExport(){setMenuOpen(false);exportMyData().catch(function(e){setAppError(e.message||'Export failed.');});}
+  function doDelete(){
+    setMenuOpen(false);
+    var ans=window.prompt('This permanently deletes all your Pitch Log data (pitches, contacts, sheets) and cancels any subscription. It cannot be undone.\n\nTip: use Export my data first.\n\nType DELETE to confirm.');
+    if(ans!=='DELETE')return;
+    deleteMyData().then(function(){sb.auth.signOut().then(function(){window.location.reload();});}).catch(function(e){setAppError(e.message);});
+  }
   function manageBilling(){setMenuOpen(false);billingRedirect('billing-portal').catch(function(e){setAppError(e.message);});}
   useEffect(function(){
     if(authState!=='authenticated'||!user)return;
@@ -2312,6 +2404,8 @@ function App(){
           h('div',{className:'acct-sep'}),
           h('button',{type:'button',role:'menuitem',className:'acct-item',onClick:function(){go('help');}},icoHelp(16),'Help & guide'),
           bill&&bill.status!=='comp'&&h('button',{type:'button',role:'menuitem',className:'acct-item',onClick:function(){if(bill.has_customer)manageBilling();else{setMenuOpen(false);subscribe();}}},bill.has_customer?'Manage subscription':'Subscribe'),
+          h('button',{type:'button',role:'menuitem',className:'acct-item',onClick:doExport},'Export my data'),
+          h('button',{type:'button',role:'menuitem',className:'acct-item danger',onClick:doDelete},'Delete my data'),
           h('div',{className:'acct-sep'}),
           h('button',{type:'button',role:'menuitem',className:'acct-item danger',onClick:function(){setMenuOpen(false);sb.auth.signOut();}},icoOut,'Sign out')
         )

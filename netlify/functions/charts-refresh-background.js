@@ -25,6 +25,18 @@ const CHART_URLS = [
 ];
 const CHART_NAME = 'Country chart playlist';
 
+// Scheduled runs (charts-cron.js) have no user login. They prove themselves with CRON_SECRET and write with the server key.
+const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const SERVICE_MODE = '__service__';
+function authHeaders(accessToken) {
+  if (accessToken === SERVICE_MODE) {
+    const h = { 'apikey': SERVICE_KEY };
+    if (!/^sb_secret_/.test(SERVICE_KEY || '')) h['Authorization'] = 'Bearer ' + SERVICE_KEY;
+    return h;
+  }
+  return { 'apikey': SUPABASE_ANON_KEY, 'Authorization': 'Bearer ' + accessToken };
+}
+
 async function saveCache(userId, accessToken, fields) {
   // Error saves leave the previous songs/sources untouched (only status + note change).
   const row = Object.assign({
@@ -40,19 +52,18 @@ async function saveCache(userId, accessToken, fields) {
   }
   const r = await fetch(SUPABASE_URL + '/rest/v1/pl_chart_cache?on_conflict=user_id,chart_key', {
     method: 'POST',
-    headers: {
+    headers: Object.assign({
       'Content-Type': 'application/json',
-      'apikey': SUPABASE_ANON_KEY,
-      'Authorization': 'Bearer ' + accessToken,
       'Content-Profile': 'pitch_log',
       'Prefer': 'resolution=merge-duplicates,return=minimal'
-    },
+    }, authHeaders(accessToken)),
     body: JSON.stringify(row)
   });
   if (!r.ok) console.log('Cache save failed:', r.status, await r.text());
 }
 
 async function checkGate(accessToken) {
+  if (accessToken === SERVICE_MODE) return 'ok';
   try {
     const r = await fetch(SUPABASE_URL + '/rest/v1/rpc/' + GATE_RPC, {
       method: 'POST',
@@ -197,7 +208,9 @@ function str(v) { return typeof v === 'string' ? v.trim() : ''; }
 exports.handler = async function (event) {
   let payload;
   try { payload = JSON.parse(event.body); } catch (e) { return { statusCode: 200, body: '' }; }
-  const userId = payload.userId, accessToken = payload.accessToken;
+  const userId = payload.userId;
+  let accessToken = payload.accessToken;
+  if (payload.cronSecret && process.env.CRON_SECRET && payload.cronSecret === process.env.CRON_SECRET && SERVICE_KEY) accessToken = SERVICE_MODE;
   if (!userId || !accessToken) { console.log('Missing userId/accessToken'); return { statusCode: 200, body: '' }; }
 
   const firecrawlKey = process.env.FIRECRAWL_API_KEY;
