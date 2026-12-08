@@ -787,14 +787,13 @@ function LoginScreen(){
     return function(){clearTimeout(t);};
   },[cooldown]);
   function switchMode(m){setMode(m);setError('');setNotice('');setSent(false);setCapToken('');setCapKey(capKey+1);}
-  function capOpts(o){ if(TURNSTILE_SITE_KEY) o.captchaToken=capToken; return o; }
+  function capOpts(o){ if(TURNSTILE_SITE_KEY&&capToken) o.captchaToken=capToken; return o; }
   function submit(){
     setError('');setNotice('');
     if(!email){setError('Enter your email.');return;}
     if(mode!=='reset'&&!password){setError('Enter your password.');return;}
     if(mode==='signup'&&password.length<8){setError('Use a password of at least 8 characters.');return;}
     if(mode==='signup'&&!agreed){setError('Please accept the Terms and Privacy Policy to create an account.');return;}
-    if(TURNSTILE_SITE_KEY&&!capToken){setError('Please complete the check below.');return;}
     setLoading(true);
     var op;
     if(mode==='signin') op=sb.auth.signInWithPassword({email:email,password:password,options:capOpts({})});
